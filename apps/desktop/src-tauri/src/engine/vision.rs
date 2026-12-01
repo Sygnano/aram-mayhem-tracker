@@ -8,9 +8,10 @@
 //! shown: the cards can be hidden and re-shown with the in-game button, or kept open while alive,
 //! and the worker simply follows what is on screen.
 //!
-//! A tick costs well under a millisecond outside an offer — one small capture and one correlation —
-//! and about 100 ms when an offer is on screen and its titles have changed, so the tick rate rather
-//! than the work decides how quickly a rerolled card is picked up.
+//! A tick costs a few milliseconds outside an offer — one small capture of the reroll strip and a
+//! handful of correlations, 7 ms in release (D-095) — and about 100 ms when an offer is on screen
+//! and its titles have changed, so the tick rate rather than the work decides how quickly a
+//! rerolled card is picked up.
 //!
 //! Generic over [`ScreenCapture`] and [`OcrEngine`], so the whole pipeline is exercised in tests
 //! with real screenshots. On Windows it runs with GDI capture and the bundled PaddleOCR model on
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mayhem_core::anvils::ShardInfo;
-use mayhem_core::augments::{OfferReading, OFFER_SLOTS};
+use mayhem_core::augments::OfferReading;
 use mayhem_core::clock::GameClock;
 use mayhem_core::layout::{AugmentLayout, TitleLines};
 use mayhem_vision::anvil::{is_anvil_offer, read_anvil, AnvilRead, ShardMatcher};
@@ -32,7 +33,7 @@ use mayhem_vision::capture::ScreenCapture;
 use mayhem_vision::frames::FrameDetectorConfig;
 use mayhem_vision::matcher::AugmentMatcher;
 use mayhem_vision::ocr::OcrEngine;
-use mayhem_vision::offer::{read_offer, scan_cards, CardDetectors, Fingerprint, OfferRead};
+use mayhem_vision::offer::{read_offer, scan_cards_hinted, CardDetectors, Fingerprint, OfferRead, ScanHint};
 use mayhem_vision::reroll::RerollDetectorConfig;
 use mayhem_vision::VisionError;
 
@@ -105,6 +106,9 @@ pub struct VisionWorker<C: ScreenCapture, O: OcrEngine> {
     last_anvil: Option<(Instant, AnvilRead)>,
     /// When the card area was last scanned without a button to justify it.
     last_sweep: Option<Instant>,
+    /// What the last scan saw, so the next one checks that reroll row first and probes the other
+    /// with one box (D-095).
+    hint: ScanHint,
     rate: f64,
     last_tick: Option<Instant>,
 }
@@ -117,6 +121,7 @@ struct TickOutput {
     game_window_found: bool,
     cards: Vec<CardFrameView>,
     cards_on_screen: bool,
+    card_count: usize,
     rerolls: Vec<RerollView>,
     button: ButtonView,
     offer: Option<OfferReading>,
@@ -139,6 +144,7 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
             last_read: None,
             last_anvil: None,
             last_sweep: None,
+            hint: ScanHint::default(),
             rate: 0.0,
             last_tick: None,
         }
@@ -205,7 +211,8 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
         out.client_size = Some((client.width, client.height));
         // Stamp the sample at capture time, extrapolated from the last Live Client poll.
         out.at = job.clock.game_time_at(now_local);
-        if !job.layout.fits(&client) {
+        // Three cards is the narrow case; a window too narrow for four only loses four-card offers.
+        if !job.layout.fits(&client, 3) {
             out.error = Some(format!(
                 "the game window ({}×{}) is too narrow for the augment cards",
                 client.width, client.height
@@ -226,13 +233,15 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
         let (_, detectors) = self.detectors.as_ref().expect("set above");
         // Scan the card area with nothing to justify it only on the periodic sweep.
         let sweep_due = self.last_sweep.is_none_or(|t| t.elapsed() >= BUTTONLESS_SWEEP);
-        let scan = match scan_cards(&mut self.capture, &client, &job.layout, detectors, sweep_due) {
+        let scan = match scan_cards_hinted(&mut self.capture, &client, &job.layout, detectors, sweep_due, self.hint) {
             Ok(s) => s,
             Err(e) => {
                 out.error = Some(format!("card capture: {e}"));
                 return out;
             }
         };
+        self.hint =
+            ScanHint { expected: scan.cards_on_screen().then_some(scan.count), probe: self.hint.probe.wrapping_add(1) };
         let no_buttons = !scan.button.present && !scan.rerolls.iter().any(|r| r.present);
         if sweep_due && no_buttons {
             self.last_sweep = Some(Instant::now());
@@ -246,19 +255,20 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
         }
         out.cards = scan.frames.iter().map(CardFrameView::from).collect();
         out.cards_on_screen = scan.cards_on_screen();
+        out.card_count = scan.count;
         out.rerolls = scan.rerolls.iter().map(RerollView::from).collect();
         out.button = ButtonView { score: scan.button.score, present: scan.button.present };
 
         match (&scan.titles, &job.matcher) {
             (Some(titles), Some(matcher)) => {
                 let lines = job.layout.title_lines();
-                self.read_titles(titles, lines, scan.values.as_ref(), matcher.clone(), job.anvils.clone(), &mut out)
+                self.read_titles(titles, lines, scan.values.as_deref(), matcher.clone(), job.anvils.clone(), &mut out)
             }
             // Cards on screen but no names to match against: say so, keep the offer as is.
             (Some(_), None) => out.error = Some("augment names are not loaded yet (static data)".into()),
             // Cards up but no crops to read: hold the last reading rather than closing the offer.
             (None, _) if scan.cards_on_screen() => {
-                out.offer = self.last_read.as_ref().map(|(_, r)| r.reading);
+                out.offer = self.last_read.as_ref().map(|(_, r)| r.reading.clone());
                 out.anvil = self.last_anvil.as_ref().map(|(_, r)| r.clone());
             }
             // The cards are genuinely gone. An empty reading lets the tracker close the offer, and
@@ -282,11 +292,15 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
     /// instead would make panels flicker out and back for no reason the player can see.
     ///
     /// This only ever carries within one continuous sighting of the cards: when they leave the
-    /// screen the memory is dropped, so the next offer starts from nothing.
+    /// screen the memory is dropped, so the next offer starts from nothing. Nor does it carry between
+    /// readings of a different number of cards, which are different offers (D-095).
     fn sticky(&self, fresh: OfferReading) -> OfferReading {
         let Some((_, prev)) = self.last_read.as_ref() else { return fresh };
+        if prev.reading.slots.len() != fresh.slots.len() {
+            return fresh;
+        }
         let mut slots = fresh.slots;
-        for i in 0..OFFER_SLOTS {
+        for i in 0..slots.len() {
             if slots[i].is_some() {
                 continue;
             }
@@ -303,9 +317,9 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
 
     fn read_titles(
         &mut self,
-        titles: &[mayhem_vision::RgbaImage; OFFER_SLOTS],
+        titles: &[mayhem_vision::RgbaImage],
         lines: TitleLines,
-        values: Option<&[[mayhem_vision::RgbaImage; 2]; OFFER_SLOTS]>,
+        values: Option<&[[mayhem_vision::RgbaImage; 2]]>,
         matcher: Arc<AugmentMatcher>,
         anvils: Option<(Arc<ShardMatcher>, Arc<Vec<ShardInfo>>)>,
         out: &mut TickOutput,
@@ -319,7 +333,7 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
                 out.offer = Some(OfferReading::default());
                 out.anvil = Some(anvil.clone());
             } else {
-                out.offer = self.last_read.as_ref().map(|(_, r)| r.reading);
+                out.offer = self.last_read.as_ref().map(|(_, r)| r.reading.clone());
             }
             return;
         }
@@ -347,17 +361,10 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
             if is_anvil_offer(&read.matches, &shard_matches) {
                 match read_anvil(engine, catalogue, &read.texts, shard_matches, values) {
                     Ok(mut anvil) => {
-                        // Anvil cards cannot be rerolled, so a reading that cannot settle the tier
-                        // (a cursor over the numbers) keeps the one that could.
-                        if anvil.decision.tier.is_none() {
-                            if let Some((_, prev)) = self.last_anvil.as_ref().filter(|(_, p)| p.decision.tier.is_some())
-                            {
-                                anvil.decision = prev.decision.clone();
-                            }
-                        }
+                        keep_settled_tier(self.last_anvil.as_ref().map(|(_, p)| p), &mut anvil);
                         out.ocr_debug = Some(OcrDebug {
                             texts: read.texts.clone(),
-                            scores: anvil.matches.clone().map(|m| m.map(|m| m.score)),
+                            scores: anvil.matches.iter().map(|m| m.as_ref().map(|m| m.score)).collect(),
                             at_game_time: out.at.unwrap_or_default(),
                             millis: started.elapsed().as_millis() as u64,
                         });
@@ -375,16 +382,29 @@ impl<C: ScreenCapture, O: OcrEngine> VisionWorker<C, O> {
         }
 
         read.reading = self.sticky(read.reading);
-        out.offer = Some(read.reading);
+        out.offer = Some(read.reading.clone());
         out.ocr_debug = Some(OcrDebug {
             texts: read.texts.clone(),
-            scores: read.matches.map(|m| m.map(|m| m.score)),
+            scores: read.matches.iter().map(|m| m.map(|m| m.score)).collect(),
             at_game_time: out.at.unwrap_or_default(),
             millis: started.elapsed().as_millis() as u64,
         });
         self.last_fingerprint = Some(fingerprint);
         self.last_read = Some((Instant::now(), read));
         self.last_anvil = None;
+    }
+}
+
+/// Anvil cards cannot be rerolled, so a reading that cannot settle the tier (a cursor over the
+/// numbers) keeps the decision of the previous reading that could. Only from the same offer, though,
+/// and a reading of a different number of cards is a different offer (D-095).
+fn keep_settled_tier(prev: Option<&AnvilRead>, fresh: &mut AnvilRead) {
+    if fresh.decision.tier.is_some() {
+        return;
+    }
+    let settled = |p: &&AnvilRead| p.decision.tier.is_some() && p.decision.shards.len() == fresh.decision.shards.len();
+    if let Some(prev) = prev.filter(settled) {
+        fresh.decision = prev.decision.clone();
     }
 }
 
@@ -398,6 +418,7 @@ fn apply(engine: &Engine, job: &VisionJob, out: TickOutput, rate: f64) {
     st.vision.last_error = out.error;
     st.vision.cards = out.cards;
     st.vision.cards_on_screen = out.cards_on_screen;
+    st.vision.card_count = out.card_count;
     st.vision.rerolls = out.rerolls;
     st.vision.button = out.button;
     st.vision.anvil = out.anvil;
@@ -474,6 +495,37 @@ pub fn spawn(engine: Arc<Engine>) {
 mod tests {
     use super::*;
     use crate::engine::GameSession;
+    use mayhem_core::anvils::{AnvilDecision, AnvilTier};
+
+    fn anvil_read(tier: Option<AnvilTier>, cards: usize) -> AnvilRead {
+        let shard = tier.map(|_| "shard".to_string());
+        AnvilRead {
+            title_texts: vec![String::new(); cards],
+            value_texts: vec![[String::new(), String::new()]; cards],
+            matches: vec![None; cards],
+            decision: AnvilDecision { tier, shards: vec![shard; cards], problem: None },
+        }
+    }
+
+    #[test]
+    fn an_unsettled_anvil_keeps_the_tier_of_the_same_offer_only() {
+        let settled = anvil_read(Some(AnvilTier::Gold), 3);
+
+        let mut same = anvil_read(None, 3);
+        keep_settled_tier(Some(&settled), &mut same);
+        assert_eq!(same.decision, settled.decision, "same offer: the settled tier carries over");
+
+        // A different number of cards is a different offer: nothing carries, not even a tier.
+        let mut four = anvil_read(None, 4);
+        keep_settled_tier(Some(&settled), &mut four);
+        assert_eq!(four.decision.tier, None);
+        assert_eq!(four.decision.shards.len(), 4, "the decision keeps one entry per card");
+
+        // A fresh reading that settled the tier on its own is never overwritten.
+        let mut fresh = anvil_read(Some(AnvilTier::Silver), 3);
+        keep_settled_tier(Some(&settled), &mut fresh);
+        assert_eq!(fresh.decision.tier, Some(AnvilTier::Silver));
+    }
     use league_api::lcd::{ActivePlayer, AllGameData, GameData, Player};
     use mayhem_core::augments::{OfferTracker, OfferTrackerConfig};
     use mayhem_vision::capture::StillCapture;
@@ -506,6 +558,11 @@ mod tests {
                     augment(12, "Vulnerability", "kGold"),
                     augment(13, "Combusting Interest", "kGold"),
                     augment(14, "Back To Basics", "kPrismatic"),
+                    // The four-card offer (D-095).
+                    augment(21, "Urf's Champion", "kPrismatic"),
+                    augment(22, "Bouncing Bees", "kPrismatic"),
+                    augment(23, "Blade Waltz", "kPrismatic"),
+                    augment(24, "Titan's Resolve", "kPrismatic"),
                 ],
                 kiwi_jade: Vec::new(),
                 unmatched: Vec::new(),
@@ -566,6 +623,62 @@ mod tests {
         );
     }
 
+    /// The first four-card offer (D-095), native 3440x1440.
+    const FOUR_CARD_1440P: &[u8] =
+        include_bytes!("../../../../../crates/mayhem-vision/tests/fixtures/screens/augments_3440x1440_four.png");
+
+    /// A four-card offer goes all the way through: four cards named, and four anchors, each on its
+    /// own card and clear of its neighbours, so the overlay draws four panels where they belong.
+    #[test]
+    fn a_real_four_card_offer_gets_four_cards_and_four_anchors() {
+        let engine = engine_in_mayhem_game(26.0);
+        let frame = image::load_from_memory(FOUR_CARD_1440P).unwrap().to_rgba8();
+        let mut w = worker(frame, &["Urf's Champion", "Bouncing Bees", "Blade Waltz", "Titan's Resolve"]);
+        w.tick(&engine);
+        w.tick(&engine);
+
+        let snap = engine.lock().snapshot();
+        assert_eq!(snap.vision.card_count, 4);
+        assert_eq!(snap.vision.rerolls.len(), 4);
+        let offer = snap.augments.offer.expect("offer shown after two agreeing readings");
+        let names: Vec<_> = offer.cards.iter().map(|c| c.as_ref().map(|c| c.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [Some("Urf's Champion"), Some("Bouncing Bees"), Some("Blade Waltz"), Some("Titan's Resolve")]
+        );
+
+        let anchors = snap.augments.card_anchors.expect("the window size is known");
+        assert_eq!(anchors.len(), 4);
+        // The frame centres measured on the screenshot, in pixels of its 3440 width.
+        for (i, (a, x)) in anchors.iter().zip([984.5, 1474.5, 1964.5, 2454.5]).enumerate() {
+            assert!((a.center_x * 3440.0 - x).abs() <= 4.0, "anchor {i} at {}", a.center_x * 3440.0);
+        }
+        for pair in anchors.windows(2) {
+            assert!(pair[0].center_x + pair[0].width / 2.0 < pair[1].center_x - pair[1].width / 2.0, "panels overlap");
+        }
+    }
+
+    /// Back to three cards after a four-card offer: three anchors again, on the three-card row.
+    #[test]
+    fn the_anchors_follow_the_card_count() {
+        let engine = engine_in_mayhem_game(26.0);
+        let mut w = worker(
+            image::load_from_memory(FOUR_CARD_1440P).unwrap().to_rgba8(),
+            &["Urf's Champion", "Bouncing Bees", "Blade Waltz", "Titan's Resolve"],
+        );
+        w.tick(&engine);
+        assert_eq!(engine.lock().snapshot().augments.card_anchors.map(|a| a.len()), Some(4));
+
+        // The cards go, and the offer closes.
+        w.capture.frame = RgbaImage::from_pixel(1920, 1080, image::Rgba([30, 50, 60, 255]));
+        for _ in 0..OfferTrackerConfig::default().close_after {
+            w.tick(&engine);
+        }
+        let snap = engine.lock().snapshot();
+        assert!(snap.augments.offer.is_none());
+        assert_eq!(snap.augments.card_anchors.map(|a| a.len()), Some(3));
+    }
+
     /// A fifth offer used to come out as stage 5, which no pool answers.
     #[test]
     fn a_fifth_offer_takes_its_stage_from_the_level() {
@@ -575,9 +688,9 @@ mod tests {
             let game = st.game.as_mut().unwrap();
             game.data.active_player.level = 13;
             for stage in 1..=4i64 {
-                let cards = OfferReading { slots: [Some(900 + stage), Some(910 + stage), Some(920 + stage)] };
+                let cards = OfferReading { slots: vec![Some(900 + stage), Some(910 + stage), Some(920 + stage)] };
                 for _ in 0..2 {
-                    game.offers.feed(stage as f64, cards, stage as u8);
+                    game.offers.feed(stage as f64, cards.clone(), stage as u8);
                 }
                 for _ in 0..3 {
                     game.offers.feed(stage as f64, OfferReading::default(), stage as u8);
@@ -629,7 +742,7 @@ mod tests {
             }
         };
         blank_out(layout.button(&client));
-        for r in layout.rerolls(&client) {
+        for r in layout.rerolls(&client, 3) {
             blank_out(r);
         }
 

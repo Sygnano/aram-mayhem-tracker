@@ -1,5 +1,5 @@
 //! Screen reading for the offered augments, which no API exposes: find the cards by their
-//! frames ([`frames`]), OCR the three titles with the bundled PaddleOCR model ([`paddle`]), and
+//! frames ([`frames`]), OCR the three or four titles (D-095) with the bundled PaddleOCR model ([`paddle`]), and
 //! match them against the closed vocabulary of the Mayhem augment pool ([`matcher`], [`offer`]).
 //! Everything needed ships inside the app.
 //!

@@ -58,7 +58,8 @@ function caveat(a: RankedAugment): string | null {
 }
 
 /**
- * One panel per card, anchored by its bottom edge just above the reroll button.
+ * One panel per card, three or four (D-095), anchored by its bottom edge just above the reroll
+ * button.
  *
  * The anchors come from the backend, which owns the measured card layout; nothing here recomputes
  * where the cards are.
@@ -68,7 +69,7 @@ export function CardPanels({ s }: { s: Snapshot }) {
   const anchors = s.augments.cardAnchors;
 
   if (!offer) {
-    // Cards are on screen but not read yet: one quiet line rather than three empty panels.
+    // Cards are on screen but not read yet: one quiet line rather than a row of empty panels.
     if (s.vision.cardsOnScreen) {
       return (
         <div className="ov-due">
@@ -137,9 +138,10 @@ const ANVIL_TIER_COLOUR: Record<AnvilTier, string> = {
  *
  * The label reads `#n / nmax` so it is plainly a ranking. n is the shard's rank in the whole pool
  * for its tier, from the rankings authored in the service's editor: the same shard always shows the
- * same number for the same champion, and ties share one. nmax is the worst rank in that ranking. The best card on screen is highlighted. An unranked shard gets no label, and when
- * nothing can be labelled - no group for this champion, or the tier is not settled - one quiet line
- * says why instead of three empty boxes.
+ * same number for the same champion, and ties share one. nmax is the worst rank in that ranking.
+ * The best card on screen is highlighted. An unranked shard gets no label, and when nothing can be
+ * labelled - no group for this champion, or the tier is not settled - one quiet line says why
+ * instead of a row of empty boxes.
  */
 export function AnvilLabels({ s }: { s: Snapshot }) {
   const anvil = s.anvil;
@@ -266,6 +268,39 @@ function Pending({ s }: { s: Snapshot }) {
   return <div className="ov-panel-empty">…</div>;
 }
 
+/** The list's width as styled, and the narrowest it is allowed to become, in `vh`. */
+const POOL_WIDTH_VH = 23;
+const POOL_MIN_WIDTH_VH = 16;
+/** Its `right` offset as styled, and the gap it keeps from the last card, as fractions of the width. */
+const POOL_RIGHT = 0.012;
+const POOL_GAP = 0.004;
+
+/** Where the list goes: hidden, or shown at the styled width (`width` undefined) or a narrower one. */
+type PoolFit = { hidden: true } | { hidden: false; width?: string };
+
+/**
+ * How the list gives way to the cards (D-095).
+ *
+ * A four-card row reaches further right than three cards do. Where there is room right of the last
+ * card, the list keeps its styled width; where there is a little less (16:9), it narrows to that
+ * room, but never below a width its rows can still be read at. Where even that does not fit (16:10,
+ * 4:3), the list is hidden while the four cards are up, because covering a card is worse than not
+ * listing the pool; it comes back with the next offer that leaves it room. Three cards never hide
+ * it: they leave it room on every window but 4:3 and 5:4, where it has always sat over the last
+ * card and still does.
+ */
+function poolFit(s: Snapshot): PoolFit {
+  const anchors = s.augments.cardAnchors;
+  const size = s.vision.clientSize;
+  if (!anchors || anchors.length === 0 || !size) return { hidden: false };
+  const last = anchors[anchors.length - 1];
+  const room = 1 - POOL_RIGHT - POOL_GAP - (last.centerX + last.cardWidth / 2);
+  const vh = size[1] / 100 / size[0];
+  if (room >= POOL_WIDTH_VH * vh) return { hidden: false };
+  if (room >= POOL_MIN_WIDTH_VH * vh) return { hidden: false, width: `${room * 100}%` };
+  return anchors.length > 3 ? { hidden: true } : { hidden: false };
+}
+
 /**
  * The ranked list for the offer's rarity, top right.
  *
@@ -290,7 +325,8 @@ function Pending({ s }: { s: Snapshot }) {
 export function RarityList({ s }: { s: Snapshot }) {
   const pool = s.stats.pool;
   const offer = s.augments.offer;
-  if (!pool || !offer) return null;
+  const fit = poolFit(s);
+  if (!pool || !offer || fit.hidden) return null;
 
   const offered = new Set(offer.cards.flatMap((c) => (c ? [c.id] : [])));
   const seen = new Set(s.augments.seenAugmentIds);
@@ -347,7 +383,7 @@ export function RarityList({ s }: { s: Snapshot }) {
   }
 
   return (
-    <div className="ov-pool" style={{ borderColor: rarity(pool.rarity).color }}>
+    <div className="ov-pool" style={{ borderColor: rarity(pool.rarity).color, width: fit.width }}>
       {/* No heading: the rarity is obvious from the cards, and the rows speak for themselves. The
           one thing worth saying is that the numbers are not fresh. */}
       {s.stats.freshness === "stale" && <div className="ov-pool-stale">offline copy</div>}

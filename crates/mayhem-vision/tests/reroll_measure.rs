@@ -156,7 +156,7 @@ fn cut_the_reroll_templates() {
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/reroll");
     std::fs::create_dir_all(&out).unwrap();
     for (card, state) in [(1usize, "unused"), (0, "spent")] {
-        let b = layout.reroll(&client, card);
+        let b = layout.reroll(&client, 3, card);
         let crop = image::imageops::crop_imm(&img, b.x as u32, b.y as u32, b.width, b.height).to_image();
         let path = out.join(format!("{state}.png"));
         crop.save(&path).unwrap();
@@ -198,7 +198,7 @@ fn sweep_reroll_template_boxes() {
         };
 
         let cut = |card: usize| -> RgbaImage {
-            let r = layout.reroll(&src_client, card);
+            let r = layout.reroll(&src_client, 3, card);
             crop_rgba(&source, &r).expect("template box inside the source")
         };
         let detector = RerollDetector::new(RerollDetectorConfig::default(), [cut(1), cut(0)]);
@@ -206,7 +206,7 @@ fn sweep_reroll_template_boxes() {
         let margin_of = |h: u32| (h as f32 * 0.008).round() as i32;
         let score_at = |frame: &RgbaImage, i: usize, shift: i32| -> Option<f32> {
             let client = PixelRect::new(0, 0, frame.width(), frame.height());
-            let b = layout.reroll(&client, i);
+            let b = layout.reroll(&client, 3, i);
             let m = margin_of(client.height);
             let grown = PixelRect::new(b.x - m, b.y - m + shift, b.width + 2 * m as u32, b.height + 2 * m as u32);
             let region = crop_rgba(frame, &grown)?;
@@ -238,8 +238,8 @@ fn sweep_reroll_template_boxes() {
             // near a real button. One shifted sample per button says almost nothing about how
             // often game scenery beats the threshold.
             let client = PixelRect::new(0, 0, frame.width(), frame.height());
-            let b = layout.reroll(&client, 0);
-            let real = layout.rerolls(&client);
+            let b = layout.reroll(&client, 3, 0);
+            let real = layout.rerolls(&client, 3);
             let step = (client.height / 90).max(8);
             let near_real = |x: i32, y: i32| {
                 real.iter().any(|r| (r.x - x).abs() < r.width as i32 && (r.y - y).abs() < r.height as i32)

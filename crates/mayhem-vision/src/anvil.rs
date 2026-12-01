@@ -12,7 +12,6 @@
 //!    from the numbers.
 
 use mayhem_core::anvils::{decide, numbers_in, AnvilDecision, CardEvidence, ShardInfo};
-use mayhem_core::augments::OFFER_SLOTS;
 use serde::{Deserialize, Serialize};
 
 use crate::matcher::{AugmentMatcher, AugmentName, MatcherConfig, NameMatch};
@@ -64,12 +63,16 @@ impl ShardMatcher {
 
     /// The stat on each card. The same stat is never offered twice, so a duplicate keeps the
     /// stronger reading, exactly as for augments.
-    pub fn match_offer(&self, texts: &[String; OFFER_SLOTS]) -> [Option<ShardMatch>; OFFER_SLOTS] {
-        self.inner.match_offer(texts).map(|m| {
-            m.and_then(|m| {
-                Some(ShardMatch { kind: self.kinds.get(usize::try_from(m.id).ok()?)?.clone(), score: m.score })
+    pub fn match_offer(&self, texts: &[String]) -> Vec<Option<ShardMatch>> {
+        self.inner
+            .match_offer(texts)
+            .into_iter()
+            .map(|m| {
+                m.and_then(|m| {
+                    Some(ShardMatch { kind: self.kinds.get(usize::try_from(m.id).ok()?)?.clone(), score: m.score })
+                })
             })
-        })
+            .collect()
     }
 }
 
@@ -78,7 +81,7 @@ impl ShardMatcher {
 ///
 /// No augment is named "… Shard" today, so in practice one side matches and the other does not;
 /// counting rather than requiring all three keeps one unreadable card from flipping the answer.
-pub fn is_anvil_offer(augments: &[Option<NameMatch>; OFFER_SLOTS], shards: &[Option<ShardMatch>; OFFER_SLOTS]) -> bool {
+pub fn is_anvil_offer(augments: &[Option<NameMatch>], shards: &[Option<ShardMatch>]) -> bool {
     let (mut shard_cards, mut augment_cards) = (0, 0);
     for (a, s) in augments.iter().zip(shards) {
         match (a, s) {
@@ -95,9 +98,10 @@ pub fn is_anvil_offer(augments: &[Option<NameMatch>; OFFER_SLOTS], shards: &[Opt
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnvilRead {
-    pub title_texts: [String; OFFER_SLOTS],
-    pub value_texts: [[String; 2]; OFFER_SLOTS],
-    pub matches: [Option<ShardMatch>; OFFER_SLOTS],
+    /// One entry per card, in each of the three lists.
+    pub title_texts: Vec<String>,
+    pub value_texts: Vec<[String; 2]>,
+    pub matches: Vec<Option<ShardMatch>>,
     pub decision: AnvilDecision,
 }
 
@@ -108,21 +112,23 @@ pub struct AnvilRead {
 pub fn read_anvil(
     engine: &dyn OcrEngine,
     catalogue: &[ShardInfo],
-    title_texts: &[String; OFFER_SLOTS],
-    matches: [Option<ShardMatch>; OFFER_SLOTS],
-    values: &[[RgbaImage; 2]; OFFER_SLOTS],
+    title_texts: &[String],
+    matches: Vec<Option<ShardMatch>>,
+    values: &[[RgbaImage; 2]],
 ) -> Result<AnvilRead, VisionError> {
     let crops: Vec<RgbaImage> = values.iter().flat_map(|pair| pair.iter().cloned()).collect();
     let read = engine.recognize_all(&crops)?;
     let text = |i: usize| read.get(i).map(OcrText::joined).unwrap_or_default();
-    let value_texts: [[String; 2]; OFFER_SLOTS] = std::array::from_fn(|card| [text(2 * card), text(2 * card + 1)]);
+    let value_texts: Vec<[String; 2]> = (0..values.len()).map(|card| [text(2 * card), text(2 * card + 1)]).collect();
 
-    let evidence: [CardEvidence; OFFER_SLOTS] = std::array::from_fn(|i| CardEvidence {
-        kind: matches[i].as_ref().map(|m| m.kind.clone()),
-        numbers: value_texts[i].iter().flat_map(|t| numbers_in(t)).collect(),
-    });
+    let evidence: Vec<CardEvidence> = (0..values.len())
+        .map(|i| CardEvidence {
+            kind: matches.get(i).and_then(|m| m.as_ref()).map(|m| m.kind.clone()),
+            numbers: value_texts[i].iter().flat_map(|t| numbers_in(t)).collect(),
+        })
+        .collect();
     let decision = decide(catalogue, &evidence);
-    Ok(AnvilRead { title_texts: title_texts.clone(), value_texts, matches, decision })
+    Ok(AnvilRead { title_texts: title_texts.to_vec(), value_texts, matches, decision })
 }
 
 #[cfg(test)]
@@ -147,8 +153,8 @@ mod tests {
         ]
     }
 
-    fn texts(a: &str, b: &str, c: &str) -> [String; OFFER_SLOTS] {
-        [a.into(), b.into(), c.into()]
+    fn texts(a: &str, b: &str, c: &str) -> Vec<String> {
+        vec![a.into(), b.into(), c.into()]
     }
 
     #[test]

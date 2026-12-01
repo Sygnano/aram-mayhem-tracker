@@ -2,7 +2,7 @@
 //!
 //! Everything for the locked champion is fetched during champ select (`champion.rs`), so this no
 //! longer touches the network: it looks up the prefetched pool for the offer's rarity and stage and
-//! picks out the three cards. That is what makes a reroll render as fast as OCR can name the card.
+//! picks out the cards on screen, three or four. That is what makes a reroll render as fast as OCR can name the card.
 //!
 //! One card can be a tier above the others: the golden reroll replaces a card with an augment one
 //! rarity higher. The offer's rarity is therefore the *lowest* on screen, and a card from
@@ -390,6 +390,7 @@ mod tests {
     /// Aurelion Sol in a Mayhem game, with these cards open in stage 1. Champion data is left to the
     /// test.
     fn aurelion_sol_offer(st: &mut EngineState, slots: [Option<i64>; 3]) {
+        let slots = slots.to_vec();
         use crate::engine::GameSession;
         use league_api::lcd::{ActivePlayer, AllGameData, GameData, Player};
         use mayhem_core::augments::{OfferReading, OfferTracker};
@@ -421,7 +422,7 @@ mod tests {
         let mut offers = OfferTracker::default();
         let reading = OfferReading { slots };
         for t in 0..3 {
-            offers.feed(20.0 + f64::from(t), reading, 1);
+            offers.feed(20.0 + f64::from(t), reading.clone(), 1);
         }
         assert!(offers.current().is_some(), "the tracker should have opened the offer");
         st.game =

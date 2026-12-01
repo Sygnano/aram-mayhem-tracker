@@ -315,27 +315,38 @@ impl EngineState {
             }
         });
 
+        // One anchor per card on screen: the open offer's count, else the anvil's, else whatever row
+        // the last scan found (D-095).
+        let open_offer = self.game.as_ref().filter(|g| g.is_mayhem).and_then(|g| g.offers.current());
+        let card_count = open_offer
+            .map(|o| o.slots.len())
+            .or(self.vision.anvil.as_ref().map(|a| a.decision.shards.len()))
+            .unwrap_or(self.vision.card_count);
+        let card_count = if mayhem_core::augments::OFFER_COUNTS.contains(&card_count) { card_count } else { 3 };
         let card_anchors = self.vision.client_size.map(|(w, h)| {
             let client = mayhem_core::geometry::PixelRect::new(0, 0, w, h);
-            std::array::from_fn(|i| {
-                let layout = &tuning.augment_layout;
-                let card = layout.card(&client, i);
-                CardAnchor {
-                    center_x: (card.x as f32 + card.width as f32 / 2.0) / w.max(1) as f32,
-                    panel_bottom_y: layout.panel_bottom_y(&client) / h.max(1) as f32,
-                    anvil_bottom_y: layout.anvil_label_bottom_y(&client) / h.max(1) as f32,
-                    width: card.width as f32 * layout.panel_width / w.max(1) as f32,
-                }
-            })
+            let layout = &tuning.augment_layout;
+            (0..card_count)
+                .map(|i| {
+                    let card = layout.card(&client, card_count, i);
+                    CardAnchor {
+                        center_x: (card.x as f32 + card.width as f32 / 2.0) / w.max(1) as f32,
+                        panel_bottom_y: layout.panel_bottom_y(&client) / h.max(1) as f32,
+                        anvil_bottom_y: layout.anvil_label_bottom_y(&client) / h.max(1) as f32,
+                        width: card.width as f32 * layout.panel_width / w.max(1) as f32,
+                        card_width: card.width as f32 / w.max(1) as f32,
+                    }
+                })
+                .collect()
         });
 
         let augments = match &self.game {
             Some(g) if g.is_mayhem => {
                 let unlocked = g.stages_unlocked(&tuning.augment_schedule);
-                let offer = g
-                    .offers
-                    .current()
-                    .map(|o| OfferView { stage: o.stage, cards: o.slots.map(|s| s.map(|id| self.card(id))) });
+                let offer = g.offers.current().map(|o| OfferView {
+                    stage: o.stage,
+                    cards: o.slots.iter().map(|s| s.map(|id| self.card(id))).collect(),
+                });
                 AugmentsView {
                     offer,
                     seen_augment_ids: g.offers.seen_augments().iter().copied().collect(),
@@ -474,7 +485,7 @@ impl EngineState {
 
     /// The anvil offer on screen with each card's rank for the champion.
     ///
-    /// The rank is the shard's dense rank in the whole tier's pool, not among the three cards, so
+    /// The rank is the shard's dense rank in the whole tier's pool, not among the cards on screen, so
     /// the same shard always shows the same number for the same champion.
     fn anvil_view(&self) -> snapshot::AnvilView {
         let data = &self.anvils;
@@ -690,7 +701,7 @@ mod tests {
             matches: Default::default(),
             decision: AnvilDecision {
                 tier: Some(AnvilTier::Gold),
-                shards: [Some("G_HP".into()), Some("G_AR".into()), Some("G_MR".into())],
+                shards: vec![Some("G_HP".into()), Some("G_AR".into()), Some("G_MR".into())],
                 problem: None,
             },
         });

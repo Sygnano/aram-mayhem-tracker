@@ -8,7 +8,7 @@
 //! Prismatic offer): every letter of all 18 titles read correctly. Spaces are sometimes dropped
 //! ("ScopierWeapons"), which the name matcher ignores.
 //!
-//! One card per run, three runs in parallel. The model was first built for a batch of three, which
+//! One card per run, every card's run in parallel. The model was first built for a batch of three, which
 //! `tract` optimised far worse than a batch of one: 763 ms for the three titles, against 87 ms for
 //! a single card and 90 ms for all three on their own threads — an eight-fold saving on every OCR
 //! pass, and the reason a rerolled augment now refreshes in well under a second.
@@ -28,8 +28,8 @@ const HEIGHT: usize = 48;
 /// Fixed input width. Title crops are ~8.6:1 (0.25H × 0.029H), i.e. ~413 px at 48 high; wider
 /// crops are squeezed to fit, narrower ones padded.
 const WIDTH: usize = 448;
-/// Crops per model run. One card at a time: the three titles are recognised on three threads, and
-/// a reroll changes a single card, which then costs one run instead of a batch of three.
+/// Crops per model run. One card at a time: the titles are recognised on a thread each, and a
+/// reroll changes a single card, which then costs one run instead of a batch of the whole offer.
 const BATCH: usize = 1;
 
 type Model = std::sync::Arc<TypedRunnableModel>;
@@ -118,8 +118,8 @@ impl OcrEngine for PaddleRecognizer {
         self.run_one(image)
     }
 
-    /// One thread per crop. A single run leaves most of the machine idle, and the three titles are
-    /// independent, so recognising all three costs about as long as recognising one.
+    /// One thread per crop. A single run leaves most of the machine idle, and the titles are
+    /// independent, so recognising all of them costs about as long as recognising one.
     fn recognize_all(&self, images: &[RgbaImage]) -> Result<Vec<OcrText>, VisionError> {
         if images.len() < 2 {
             return images.iter().map(|i| self.run_one(i)).collect();
@@ -173,6 +173,12 @@ mod tests {
                 n(23, "Overload", "kSilver"),
                 n(24, "Upgrade Spellblade", "kGold"),
                 n(25, "Ravenous Hunter", "kPrismatic"),
+                // The four-card offer (D-095), Blade Waltz being 11 above.
+                n(30, "Urf's Champion", "kPrismatic"),
+                n(31, "Bouncing Bees", "kPrismatic"),
+                n(32, "Titan's Resolve", "kPrismatic"),
+                n(33, "Champion's Resolve", "kGold"),
+                n(34, "Bouncing Bomb", "kSilver"),
             ],
         )
     }
@@ -263,11 +269,32 @@ mod tests {
             let client = cap.game_client_rect().unwrap();
             let scan = scan_cards(&mut cap, &client, &layout, &detectors, false).unwrap();
             let titles = scan.titles.clone().expect("cards on screen");
-            let cut = titles.each_ref().map(|t| crate::offer::title_line_crops(t, layout.title_lines()).len());
+            let cut: Vec<usize> =
+                titles.iter().map(|t| crate::offer::title_line_crops(t, layout.title_lines()).len()).collect();
             assert_eq!(cut, [1, 2, 1], "{name}: lines per card");
             let read = read_offer(&ocr, &matcher, &titles, layout.title_lines()).unwrap();
             assert_eq!(read.reading.slots, [Some(1), Some(2), Some(3)], "{name}: read {:?}", read.texts);
         }
+    }
+
+    /// The first four-card offer (D-095), read end to end with no scripted text: the four-card
+    /// row's rerolls, its card area, four title crops, the bundled OCR and the matcher. The quest
+    /// badges on the first two cards must not get in the way.
+    #[test]
+    fn reads_a_real_four_card_offer() {
+        use crate::frames::tests::FOUR_CARD_SCREEN;
+        let ocr = PaddleRecognizer::bundled().unwrap();
+        let detectors = CardDetectors::bundled(Default::default(), Default::default(), Default::default()).unwrap();
+        let (name, bytes) = FOUR_CARD_SCREEN;
+        let mut cap = StillCapture { frame: load(bytes) };
+        let client = cap.game_client_rect().unwrap();
+        let layout = AugmentLayout::default();
+        let scan = scan_cards(&mut cap, &client, &layout, &detectors, false).unwrap();
+        assert_eq!(scan.count, 4, "{name}");
+        let titles = scan.titles.clone().expect("cards on screen");
+        let read = read_offer(&ocr, &vocabulary(), &titles, layout.title_lines()).unwrap();
+        println!("{name}: {:?}", read.texts);
+        assert_eq!(read.reading.slots, [Some(30), Some(31), Some(11), Some(32)], "{name}: read {:?}", read.texts);
     }
 
     #[test]
@@ -280,7 +307,11 @@ mod tests {
         // Client area in this image (see frames.rs); only the title bands are needed here, and a
         // band on its own is a block of one line.
         let client = PixelRect { x: -81, y: -16, width: 1433, height: 600 };
-        let titles = AugmentLayout::default().titles(&client).map(|t| crop_rgba(&frame, &t).expect("inside the image"));
+        let titles: Vec<_> = AugmentLayout::default()
+            .titles(&client, 3)
+            .iter()
+            .map(|t| crop_rgba(&frame, t).expect("inside the image"))
+            .collect();
         let read = read_offer(&ocr, &vocabulary(), &titles, TitleLines::SINGLE).unwrap();
         assert_eq!(read.reading.slots, [Some(4), Some(5), Some(6)], "read {:?}", read.texts);
     }

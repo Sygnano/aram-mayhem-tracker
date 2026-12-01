@@ -18,8 +18,9 @@
 //! difference between the two is smaller than it looks — but not small enough to risk one template,
 //! so both are tried and the better score wins.
 //!
-//! Because the three rerolls appear and vanish together with the cards, **finding one is finding
-//! all three**, and the search stops at the first hit.
+//! Because the rerolls appear and vanish together with the cards, **finding one is finding all of
+//! them**, and the search stops at the first hit. Where it finds it also says how many cards there
+//! are: a three-card row and a four-card row put their buttons in places that never overlap (D-095).
 
 use std::sync::Mutex;
 
@@ -141,7 +142,7 @@ mod tests {
 
     fn detect_at(detector: &RerollDetector, frame: &RgbaImage, i: usize, shift_y: i32) -> Option<RerollMatch> {
         let client = PixelRect::new(0, 0, frame.width(), frame.height());
-        let b = AugmentLayout::default().reroll(&client, i);
+        let b = AugmentLayout::default().reroll(&client, 3, i);
         let margin = (client.height as f32 * MARGIN).round() as i32;
         let grown = PixelRect::new(
             b.x - margin,

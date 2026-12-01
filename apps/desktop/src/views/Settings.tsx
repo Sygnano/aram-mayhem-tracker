@@ -115,7 +115,9 @@ export function Settings({ s, onBack }: { s: Snapshot; onBack: () => void }) {
                 ))}
               </tbody>
             </table>
-            <p className="muted">{v.lastOcr.millis} ms for three cards</p>
+            <p className="muted">
+              {v.lastOcr.millis} ms for {v.lastOcr.texts.length} cards
+            </p>
           </>
         ) : (
           <p className="muted">No OCR pass yet.</p>

@@ -1,7 +1,6 @@
 //! What the frontends see. Emitted as the `snapshot` event several times a second and available
 //! on demand through the `get_snapshot` command. Mirrored in `src/types.ts`.
 
-use mayhem_core::augments::OFFER_SLOTS;
 use mayhem_core::ranking::{Block, Grade, Rarity};
 use mayhem_vision::frames::FrameMatch;
 use mayhem_vision::reroll::RerollMatch;
@@ -137,8 +136,9 @@ pub struct AugmentsView {
     pub offer_due: bool,
     /// Why OCR cannot run, if it cannot.
     pub ocr_blocker: Option<String>,
-    /// Where the three cards are on screen. `None` until the game window size is known.
-    pub card_anchors: Option<[CardAnchor; OFFER_SLOTS]>,
+    /// Where the cards are on screen, one per card of the offer on screen: three or four (D-095).
+    /// `None` until the game window size is known.
+    pub card_anchors: Option<Vec<CardAnchor>>,
     /// Every augment seen on screen this game. They cannot be offered again, so the list strikes
     /// them through.
     pub seen_augment_ids: Vec<i64>,
@@ -148,7 +148,8 @@ pub struct AugmentsView {
 #[serde(rename_all = "camelCase")]
 pub struct OfferView {
     pub stage: u8,
-    pub cards: [Option<AugmentCard>; OFFER_SLOTS],
+    /// Left to right, one per card on screen.
+    pub cards: Vec<Option<AugmentCard>>,
 }
 
 /// Where one card sits, normalised to the client area (0..1).
@@ -168,13 +169,16 @@ pub struct CardAnchor {
     pub anvil_bottom_y: f32,
     /// The panel's width: the card frame's width scaled by `AugmentLayout::panel_width`.
     pub width: f32,
+    /// The card frame's own width, so the overlay knows where the row of cards ends and can keep
+    /// the augment list clear of the last card (D-095).
+    pub card_width: f32,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrDebug {
-    pub texts: [String; OFFER_SLOTS],
-    pub scores: [Option<f32>; OFFER_SLOTS],
+    pub texts: Vec<String>,
+    pub scores: Vec<Option<f32>>,
     pub at_game_time: f64,
     pub millis: u64,
 }
@@ -199,6 +203,8 @@ pub struct VisionView {
     pub cards: Vec<CardFrameView>,
     /// The cards are drawn: any reroll button, or any card frame.
     pub cards_on_screen: bool,
+    /// How many cards the last scan found the row of: 3 or 4 (D-095), 3 when nothing was found.
+    pub card_count: usize,
     pub last_ocr: Option<OcrDebug>,
     /// The raw anvil reading (texts, numbers' verdict), for the settings screen.
     pub anvil: Option<mayhem_vision::anvil::AnvilRead>,
@@ -375,7 +381,7 @@ pub struct OfferStats {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsView {
-    /// The three cards with their win rates, deltas and per-stage numbers, best first.
+    /// The cards on screen, three or four, with their win rates, deltas and per-stage numbers, best first.
     pub offer: Option<OfferStats>,
     /// The ranked list for this offer's rarity, which the overlay opens top right.
     pub pool: Option<PoolStats>,

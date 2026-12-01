@@ -345,7 +345,7 @@ button.ov-cs-armed { border-color: #ffd36b; box-shadow: 0 0 0.8vh rgba(255, 196,
 .ov-pool-tier { font-weight: 700; text-align: center; }
 .ov-pool-rank { color: var(--muted); text-align: right; }
 .ov-pool-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The cards actually on screen, so the list answers "which of these three" at a glance. */
+/* The cards actually on screen, so the list answers "which of these cards" at a glance. */
 .ov-pool-offered { background: rgba(226, 185, 74, 0.16); border-radius: 0.3vh; }
 .ov-pool-offered .ov-pool-name { font-weight: 600; }
 /* Cannot be offered at this stage. */

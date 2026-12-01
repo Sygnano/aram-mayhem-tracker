@@ -5,7 +5,7 @@
 //! card frame, or two words run together still land on the right name, and anything that is not
 //! clearly one name is rejected rather than guessed.
 
-use mayhem_core::augments::{AugmentId, OFFER_SLOTS};
+use mayhem_core::augments::AugmentId;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -176,7 +176,7 @@ impl AugmentMatcher {
         self.accept(&self.ranked(&key, rarity), &[])
     }
 
-    /// Matches all three cards together.
+    /// Matches all the cards of an offer together, three or four.
     ///
     /// **The names decide the tier.** An offer is one tier, and every name in the vocabulary
     /// carries its own rarity, so the cards that read cleanly say what the others must be - a far
@@ -187,13 +187,15 @@ impl AugmentMatcher {
     /// other two, and pass one names it with no tier involved.
     ///
     /// The same augment is never offered twice, so a duplicate reading keeps the stronger card.
-    pub fn match_offer(&self, texts: &[String; OFFER_SLOTS]) -> [Option<NameMatch>; OFFER_SLOTS] {
+    ///
+    /// One text per card, left to right, and one match per text back: three or four (D-095).
+    pub fn match_offer(&self, texts: &[String]) -> Vec<Option<NameMatch>> {
         // Pass one: plain name matching, with no rarity involved at all.
-        let mut out: [Option<NameMatch>; OFFER_SLOTS] = std::array::from_fn(|i| self.match_text(&texts[i]));
+        let mut out: Vec<Option<NameMatch>> = texts.iter().map(|t| self.match_text(t)).collect();
 
         // Resolve duplicates: keep the stronger reading.
-        for i in 0..OFFER_SLOTS {
-            for j in (i + 1)..OFFER_SLOTS {
+        for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
                 if let (Some(a), Some(b)) = (out[i], out[j]) {
                     if a.id == b.id {
                         if a.score >= b.score {
@@ -208,7 +210,7 @@ impl AugmentMatcher {
 
         // Pass two: retry whatever did not match, nudged towards the tier the others agree on.
         let hint = self.tier_of_matches(&out);
-        for i in 0..OFFER_SLOTS {
+        for i in 0..out.len() {
             if out[i].is_some() {
                 continue;
             }
@@ -223,7 +225,7 @@ impl AugmentMatcher {
     }
 
     /// The tier the matched names agree on, when at least two of them do and none dissents.
-    fn tier_of_matches(&self, matches: &[Option<NameMatch>; OFFER_SLOTS]) -> Option<&str> {
+    fn tier_of_matches(&self, matches: &[Option<NameMatch>]) -> Option<&str> {
         let tiers: Vec<&str> = matches.iter().flatten().filter_map(|m| self.rarity_of(m.id)).collect();
         tiers.first().filter(|r| tiers.len() >= 2 && tiers.iter().all(|x| x == *r)).copied()
     }
@@ -414,7 +416,7 @@ mod tests {
         let m = vocab();
         let texts = ["All For You".to_string(), "Draw Youur Sword".to_string(), "Wee Woo Wee Woo".to_string()];
         let out = m.match_offer(&texts);
-        assert_eq!(out.map(|s| s.map(|m| m.id)), [Some(1141), Some(1134), Some(1005)]);
+        assert_eq!(out.iter().map(|s| s.map(|m| m.id)).collect::<Vec<_>>(), [Some(1141), Some(1134), Some(1005)]);
     }
 
     /// The tier consensus is a nudge from the *other cards' names*, and it only breaks ties: it

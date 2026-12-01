@@ -57,7 +57,7 @@ fn measure_title_lines() {
             continue;
         };
         for (i, block) in titles.iter().enumerate() {
-            let title = layout.title(&client, i);
+            let title = layout.title(&client, scan.count, i);
             let block_top = title.y - lines.rise(title.height) as i32;
             let crops = title_line_crops(block, lines);
             let texts: Vec<String> = ocr.recognize_all(&crops).unwrap().iter().map(|t| t.joined()).collect();

@@ -1,4 +1,4 @@
-//! Reading the three offered augment cards.
+//! Reading the offered augment cards: three, or four (D-095).
 //!
 //! The pipeline is ordered by cost, and each stage only earns the next one:
 //!
@@ -19,7 +19,7 @@
 //! [`title_line_crops`] cuts it into the lines that have text on them before OCR.
 
 use image::RgbaImage;
-use mayhem_core::augments::{OfferReading, OFFER_SLOTS};
+use mayhem_core::augments::OfferReading;
 use mayhem_core::geometry::PixelRect;
 use mayhem_core::layout::{AugmentLayout, TitleLines};
 use serde::{Deserialize, Serialize};
@@ -70,26 +70,36 @@ impl CardDetectors {
 /// One look at the augment screen.
 #[derive(Debug, Clone)]
 pub struct CardScan {
+    /// How many cards the offer has: 3, or 4 since late 2026 (D-095). It is the row whose reroll
+    /// buttons, or failing those whose frames, were found, and every list below is that long. Three
+    /// when nothing was found.
+    pub count: usize,
     /// The reroll button under each card. Present exactly while the cards are drawn.
-    pub rerolls: [RerollMatch; OFFER_SLOTS],
+    pub rerolls: Vec<RerollMatch>,
     /// The "hide augments" button, which stays up even when the cards are put away.
     pub button: ButtonMatch,
     /// Card frames. All absent when the card area was not captured.
-    pub frames: [FrameMatch; OFFER_SLOTS],
+    pub frames: Vec<FrameMatch>,
     /// Title blocks, only when the cards are on screen. Each is the title band with the room above
     /// it that a wrapped title grows into; [`title_line_crops`] cuts it into lines.
-    pub titles: Option<[RgbaImage; OFFER_SLOTS]>,
+    pub titles: Option<Vec<RgbaImage>>,
     /// The two value lines under each title, cropped with the titles. Only stat anvil cards have
     /// anything there; they are read only once the titles say the offer is an anvil.
-    pub values: Option<[[RgbaImage; 2]; OFFER_SLOTS]>,
+    pub values: Option<Vec<[RgbaImage; 2]>>,
 }
 
 impl CardScan {
     pub fn absent() -> Self {
+        Self::nothing(3)
+    }
+
+    /// Nothing found on a row of `count` cards.
+    fn nothing(count: usize) -> Self {
         Self {
-            rerolls: [RerollMatch::absent(); OFFER_SLOTS],
+            count,
+            rerolls: vec![RerollMatch::absent(); count],
             button: ButtonMatch::absent(),
-            frames: [FrameMatch::absent(); OFFER_SLOTS],
+            frames: vec![FrameMatch::absent(); count],
             titles: None,
             values: None,
         }
@@ -97,9 +107,9 @@ impl CardScan {
 
     /// The cards are drawn, so there are titles to read and somewhere to put the overlay panels.
     ///
-    /// **One of anything is enough.** An offer is all-or-nothing - three cards and three reroll
+    /// **One of anything is enough.** An offer is all-or-nothing - the cards and their reroll
     /// buttons appear and vanish together - so a single reroll button or a single card frame proves
-    /// all three are there. Demanding more only loses offers, because whatever hides one card (a
+    /// all of them are there. Demanding more only loses offers, because whatever hides one card (a
     /// spell effect, the cursor, a champion portrait, the game's own tooltip) does not hide the
     /// rest.
     ///
@@ -125,6 +135,15 @@ impl CardScan {
 ///
 /// The title band is the bottom line of the title, and the crop is grown upwards from it for the
 /// lines above.
+///
+/// **How many cards** (D-095): a three-card row and a four-card row put their reroll buttons in
+/// places that never overlap, so the reroll stage tries the three-card row first, exactly as it
+/// always did, and the four-card row only when that found nothing. The row that answers is the
+/// count. When no reroll answers, the card frames are asked the same question in the same order.
+/// A row that does not fit the window is never tried (four cards on 5:4).
+///
+/// Without a [`ScanHint`] the four-card row is probed with its first box only; see the hint for
+/// why one box is enough.
 pub fn scan_cards(
     capture: &mut dyn ScreenCapture,
     client: &PixelRect,
@@ -132,19 +151,53 @@ pub fn scan_cards(
     detectors: &CardDetectors,
     force_cards: bool,
 ) -> Result<CardScan, VisionError> {
-    let rerolls = scan_rerolls(capture, client, layout, &detectors.rerolls)?;
-    let any_reroll = rerolls.iter().any(|r| r.present);
+    scan_cards_hinted(capture, client, layout, detectors, force_cards, ScanHint::default())
+}
+
+/// What the previous look saw, so this one checks the reroll row it expects in full and the others
+/// with a single box each (D-095).
+///
+/// Outside an offer - nearly all of a game - every reroll box is a miss, and each miss is a full
+/// correlation. Checking all seven boxes of both rows doubled the idle cost of a tick; one box of the
+/// row that is not expected is enough, because an offer's reroll buttons are all up or all gone, and
+/// [`probe`](Self::probe) turns which box that is over successive looks, so a cursor resting on one
+/// button cannot hide the offer for more than a tick. Should the probe still miss, the "hide
+/// augments" button is asked next and the card frames then find the row, as they always did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanHint {
+    /// How many cards the previous look found on screen, if it found any. That row is checked
+    /// first and in full; without one, the three-card row is.
+    pub expected: Option<usize>,
+    /// A counter the caller advances on every look. It picks the box probed in each other row.
+    pub probe: usize,
+}
+
+/// [`scan_cards`] with what the previous look saw. The worker calls this one.
+pub fn scan_cards_hinted(
+    capture: &mut dyn ScreenCapture,
+    client: &PixelRect,
+    layout: &AugmentLayout,
+    detectors: &CardDetectors,
+    force_cards: bool,
+    hint: ScanHint,
+) -> Result<CardScan, VisionError> {
+    let counts = layout.counts_that_fit(client);
+    let rows = scan_rerolls(capture, client, layout, &detectors.rerolls, &reroll_plan(&counts, hint))?;
+    let hit = rows.iter().find(|(_, row)| row.iter().any(|r| r.present)).map(|(n, _)| *n);
+    let row_of = |n: usize| {
+        rows.iter().find(|(m, _)| *m == n).map(|(_, row)| row.clone()).unwrap_or_else(|| vec![RerollMatch::absent(); n])
+    };
     // The hide button only answers a question the rerolls left open, so skip it when they didn't.
     let button =
-        if any_reroll { ButtonMatch::absent() } else { scan_button(capture, client, layout, &detectors.button)? };
+        if hit.is_some() { ButtonMatch::absent() } else { scan_button(capture, client, layout, &detectors.button)? };
 
-    if !any_reroll && !button.present && !force_cards {
-        return Ok(CardScan { rerolls, button, ..CardScan::absent() });
+    if hit.is_none() && !button.present && !force_cards {
+        return Ok(CardScan { rerolls: row_of(3), button, ..CardScan::absent() });
     }
-    let mut scan = scan_card_area(capture, client, layout, &detectors.frames)?;
-    scan.rerolls = rerolls;
+    let mut scan = scan_card_area(capture, client, layout, &detectors.frames, &counts, hit)?;
+    scan.rerolls = row_of(scan.count);
     scan.button = button;
-    // The crops were taken before the rerolls were known here; re-apply the rule with them in hand.
+    // The frames alone decided whether to crop; re-apply the rule with the rerolls in hand.
     if !scan.cards_on_screen() {
         scan.titles = None;
         scan.values = None;
@@ -152,30 +205,64 @@ pub fn scan_cards(
     Ok(scan)
 }
 
-/// Stage one: are the cards drawn? One capture of the reroll strip, then up to three correlations.
+/// Which reroll boxes stage one checks: for each row, in the order tried, the indices of its boxes.
 ///
-/// The search stops at the first button found, since one reroll means all three cards are up.
+/// The expected row (the hint's, or else the first that fits, three cards) is checked in full; the
+/// others with the one box the probe counter points at.
+fn reroll_plan(counts: &[usize], hint: ScanHint) -> Vec<(usize, Vec<usize>)> {
+    let first = hint.expected.filter(|n| counts.contains(n)).or(counts.first().copied());
+    let Some(first) = first else { return Vec::new() };
+    let mut plan = vec![(first, (0..first).collect())];
+    plan.extend(counts.iter().filter(|&&n| n != first).map(|&n| (n, vec![hint.probe % n])));
+    plan
+}
+
+/// Stage one: are the cards drawn, and how many are there? One capture of a strip holding every
+/// box in `plan`, then one correlation per box.
+///
+/// A row's search stops at its first button found, since one reroll means all the cards are up, and
+/// the rows after a row with a hit are not tried. Returns each row tried with what it found, in the
+/// order tried; a box that was not checked reads as absent.
 fn scan_rerolls(
     capture: &mut dyn ScreenCapture,
     client: &PixelRect,
     layout: &AugmentLayout,
     detector: &RerollDetector,
-) -> Result<[RerollMatch; OFFER_SLOTS], VisionError> {
+    plan: &[(usize, Vec<usize>)],
+) -> Result<Vec<(usize, Vec<RerollMatch>)>, VisionError> {
     let margin = (client.height as f32 * REROLL_MARGIN).round() as i32;
-    let boxes = layout.rerolls(client);
-    let grown = boxes
-        .map(|b| PixelRect::new(b.x - margin, b.y - margin, b.width + 2 * margin as u32, b.height + 2 * margin as u32));
-    let bounds = grown.iter().copied().reduce(|a, b| a.union(&b)).expect("non-empty");
-    let Some(bounds) = bounds.intersect(client).filter(|r| *r == bounds) else {
-        return Ok([RerollMatch::absent(); OFFER_SLOTS]);
+    let grow = |b: &PixelRect| {
+        PixelRect::new(b.x - margin, b.y - margin, b.width + 2 * margin as u32, b.height + 2 * margin as u32)
+    };
+    // A window small enough to clip a box is a window that box cannot be judged from; it is left
+    // out rather than costing the other row its look.
+    let inside = |b: &PixelRect| grow(b).intersect(client) == Some(grow(b));
+    let rows: Vec<(usize, Vec<(usize, PixelRect)>)> = plan
+        .iter()
+        .map(|(n, boxes)| {
+            (*n, boxes.iter().map(|&i| (i, layout.reroll(client, *n, i))).filter(|(_, b)| inside(b)).collect())
+        })
+        .collect();
+    let bounds = rows.iter().flat_map(|(_, boxes)| boxes.iter().map(|(_, b)| grow(b))).reduce(|a, b| a.union(&b));
+    let Some(bounds) = bounds else {
+        return Ok(Vec::new());
     };
     let grab = capture.capture(&bounds)?;
 
-    let mut out = [RerollMatch::absent(); OFFER_SLOTS];
-    for i in 0..OFFER_SLOTS {
-        let Some(region) = crop_rgba(&grab, &grown[i].relative_to(&bounds)) else { continue };
-        out[i] = detector.detect(&region, boxes[i].width, boxes[i].height);
-        if out[i].present {
+    let mut out = Vec::with_capacity(rows.len());
+    for (n, boxes) in rows {
+        let mut row = vec![RerollMatch::absent(); n];
+        let mut hit = false;
+        for (i, b) in boxes {
+            let Some(region) = crop_rgba(&grab, &grow(&b).relative_to(&bounds)) else { continue };
+            row[i] = detector.detect(&region, b.width, b.height);
+            if row[i].present {
+                hit = true;
+                break;
+            }
+        }
+        out.push((n, row));
+        if hit {
             break;
         }
     }
@@ -202,48 +289,76 @@ fn scan_button(
 
 /// Stage three: grabs the card area once, checks the card frames, and crops the title bands from
 /// the same grab.
+///
+/// `count` is the row the rerolls found, when they found one; only that row is captured and
+/// checked. Without it every row in `counts` is captured in the one grab and checked in order, and
+/// the first with a frame is the count.
 fn scan_card_area(
     capture: &mut dyn ScreenCapture,
     client: &PixelRect,
     layout: &AugmentLayout,
     detector: &FrameDetector,
+    counts: &[usize],
+    count: Option<usize>,
 ) -> Result<CardScan, VisionError> {
+    let rows: Vec<usize> = count.map_or_else(|| counts.to_vec(), |n| vec![n]);
     let margin = (client.height as f32 * CARD_MARGIN).round() as i32;
-    let grown = layout
-        .cards(client)
-        .map(|c| PixelRect::new(c.x - margin, c.y - margin, c.width + 2 * margin as u32, c.height + 2 * margin as u32));
+    let grow = |c: &PixelRect| {
+        PixelRect::new(c.x - margin, c.y - margin, c.width + 2 * margin as u32, c.height + 2 * margin as u32)
+    };
     // A wrapped title keeps its last line in the band and stacks the others above it.
     let lines = layout.title_lines();
-    let titles = layout.titles(client).map(|t| {
+    let block = |t: &PixelRect| {
         let rise = lines.rise(t.height);
         PixelRect::new(t.x, t.y - rise as i32, t.width, t.height + rise)
-    });
-    let bounds = grown.iter().chain(&titles).copied().reduce(|a, b| a.union(&b)).expect("non-empty");
+    };
+    let bounds = rows
+        .iter()
+        .flat_map(|&n| {
+            let cards = layout.cards(client, n).into_iter().map(|c| grow(&c));
+            cards.chain(layout.titles(client, n).into_iter().map(|t| block(&t)))
+        })
+        .reduce(|a, b| a.union(&b))
+        .ok_or(VisionError::RegionOutOfBounds)?;
     let bounds = bounds.intersect(client).ok_or(VisionError::RegionOutOfBounds)?;
     let grab = capture.capture(&bounds)?;
 
-    let cards = layout.cards(client);
-    let frames: [FrameMatch; OFFER_SLOTS] = std::array::from_fn(|i| {
-        crop_rgba(&grab, &grown[i].relative_to(&bounds))
-            .map(|region| detector.detect(&region, cards[i].width, cards[i].height, margin as u32))
-            .unwrap_or_else(FrameMatch::absent)
-    });
-    let mut scan = CardScan { frames, ..CardScan::absent() };
-    // Crop the titles whenever there is any sign of a card; `scan_cards` decides for real.
-    if scan.frames.iter().any(|f| f.present) {
-        let crops: Option<Vec<RgbaImage>> = titles.iter().map(|t| crop_rgba(&grab, &t.relative_to(&bounds))).collect();
-        scan.titles = crops.and_then(|c| c.try_into().ok());
-        // The value lines are inside the cards, so inside the grab. Cropping them is a copy of a
-        // few thousand pixels; reading them waits until the titles say this is an anvil.
-        let values: Option<Vec<[RgbaImage; 2]>> = (0..OFFER_SLOTS)
-            .map(|i| {
-                let [a, b] = layout.values(client, i);
-                Some([crop_rgba(&grab, &a.relative_to(&bounds))?, crop_rgba(&grab, &b.relative_to(&bounds))?])
+    let mut unseen = None;
+    for &n in &rows {
+        // An outer card can sit closer to the window edge than the search margin (four cards on
+        // 4:3), so the search box is clipped to the window rather than given up on: the card itself
+        // fits, and only the offsets past the edge are lost.
+        let frames: Vec<FrameMatch> = layout
+            .cards(client, n)
+            .iter()
+            .map(|c| {
+                grow(c)
+                    .intersect(client)
+                    .and_then(|r| crop_rgba(&grab, &r.relative_to(&bounds)))
+                    .map(|region| detector.detect(&region, c.width, c.height, margin as u32))
+                    .unwrap_or_else(FrameMatch::absent)
             })
             .collect();
-        scan.values = values.and_then(|v| v.try_into().ok());
+        if !frames.iter().any(|f| f.present) {
+            // Keep the first row's scores for the settings screen, in case no row has a card.
+            unseen.get_or_insert(CardScan { frames, ..CardScan::nothing(n) });
+            continue;
+        }
+        let mut scan = CardScan { frames, ..CardScan::nothing(n) };
+        // Crop the titles whenever there is any sign of a card; `scan_cards` decides for real.
+        let crop = |r: &PixelRect| crop_rgba(&grab, &r.relative_to(&bounds));
+        scan.titles = layout.titles(client, n).iter().map(|t| crop(&block(t))).collect();
+        // The value lines are inside the cards, so inside the grab. Cropping them is a copy of a
+        // few thousand pixels; reading them waits until the titles say this is an anvil.
+        scan.values = (0..n)
+            .map(|i| {
+                let [a, b] = layout.values(client, n, i);
+                Some([crop(&a)?, crop(&b)?])
+            })
+            .collect();
+        return Ok(scan);
     }
-    Ok(scan)
+    Ok(unseen.unwrap_or_else(CardScan::absent))
 }
 
 /// The result of one pass, with the raw text kept for the settings screen.
@@ -251,8 +366,9 @@ fn scan_card_area(
 #[serde(rename_all = "camelCase")]
 pub struct OfferRead {
     pub reading: OfferReading,
-    pub texts: [String; OFFER_SLOTS],
-    pub matches: [Option<NameMatch>; OFFER_SLOTS],
+    /// One per card, left to right.
+    pub texts: Vec<String>,
+    pub matches: Vec<Option<NameMatch>>,
 }
 
 /// Cuts a title block into the lines that have text on them, top line first.
@@ -295,7 +411,7 @@ fn has_text(band: &RgbaImage) -> bool {
     ink >= band.height() as usize
 }
 
-/// OCR the three title blocks and match them against the augment vocabulary.
+/// OCR the title blocks, one per card, and match them against the augment vocabulary.
 ///
 /// Each block is cut into its lines first (`lines` says how they are stacked), every line of every
 /// card is recognised in one batch, and a card's lines are joined back into its title. A line is
@@ -306,20 +422,23 @@ fn has_text(band: &RgbaImage) -> bool {
 pub fn read_offer(
     engine: &dyn OcrEngine,
     matcher: &AugmentMatcher,
-    blocks: &[RgbaImage; OFFER_SLOTS],
+    blocks: &[RgbaImage],
     lines: TitleLines,
 ) -> Result<OfferRead, VisionError> {
-    let per_card = blocks.each_ref().map(|b| title_line_crops(b, lines));
-    let counts = per_card.each_ref().map(Vec::len);
+    let per_card: Vec<Vec<RgbaImage>> = blocks.iter().map(|b| title_line_crops(b, lines)).collect();
+    let counts: Vec<usize> = per_card.iter().map(Vec::len).collect();
     let crops: Vec<RgbaImage> = per_card.into_iter().flatten().collect();
     let mut recognised = engine.recognize_all(&crops)?.into_iter();
-    let texts: [String; OFFER_SLOTS] = counts.map(|n| {
-        let read: Vec<String> =
-            recognised.by_ref().take(n).flat_map(|t: OcrText| t.lines).filter(|l| !l.trim().is_empty()).collect();
-        read.join(" ")
-    });
+    let texts: Vec<String> = counts
+        .iter()
+        .map(|&n| {
+            let read: Vec<String> =
+                recognised.by_ref().take(n).flat_map(|t: OcrText| t.lines).filter(|l| !l.trim().is_empty()).collect();
+            read.join(" ")
+        })
+        .collect();
     let matches = matcher.match_offer(&texts);
-    let reading = OfferReading { slots: matches.map(|m| m.map(|m| m.id)) };
+    let reading = OfferReading { slots: matches.iter().map(|m| m.map(|m| m.id)).collect() };
     Ok(OfferRead { reading, texts, matches })
 }
 
@@ -335,8 +454,10 @@ impl Fingerprint {
     const STRIPES: u32 = 3;
     const PER_STRIPE: usize = (Self::W * Self::H) as usize;
 
-    pub fn of(blocks: &[RgbaImage; OFFER_SLOTS]) -> Self {
-        let mut v = Vec::with_capacity(Self::PER_STRIPE * (Self::STRIPES as usize) * OFFER_SLOTS);
+    /// A different number of blocks gives a different length, which [`distance`](Self::distance)
+    /// reads as a full change.
+    pub fn of(blocks: &[RgbaImage]) -> Self {
+        let mut v = Vec::with_capacity(Self::PER_STRIPE * (Self::STRIPES as usize) * blocks.len());
         for block in blocks {
             v.extend_from_slice(resize_gray(&to_gray(block), Self::W, Self::H * Self::STRIPES).as_raw());
         }
@@ -345,8 +466,8 @@ impl Fingerprint {
 
     /// The largest mean absolute difference of any one stripe of any one card, 0..255.
     ///
-    /// Per card, not over the whole offer: a reroll replaces one title of three, so averaged across
-    /// all three its difference is diluted threefold and could fall under the change threshold. The
+    /// Per card, not over the whole offer: a reroll replaces one title of three or four, so averaged
+    /// across all of them its difference is diluted threefold or more and could fall under the change threshold. The
     /// reroll then went unnoticed until the periodic re-read came round, which is what made a
     /// rerolled augment take seconds to refresh.
     ///
@@ -371,7 +492,7 @@ impl Fingerprint {
 mod tests {
     use super::*;
     use crate::capture::StillCapture;
-    use crate::frames::tests::{load, ALL_OFFER_SCREENS, SCREENS};
+    use crate::frames::tests::{load, ALL_OFFER_SCREENS, FOUR_CARD_SCREEN, SCREENS};
     use crate::matcher::{AugmentName, MatcherConfig};
     use crate::ocr::ScriptedOcr;
     use image::Rgba;
@@ -500,6 +621,7 @@ mod tests {
             let client = cap.game_client_rect().unwrap();
             let scan = scan_cards(&mut cap, &client, &layout, &detectors, false).unwrap();
             assert!(scan.rerolls.iter().any(|r| r.present), "{name}: no reroll found");
+            assert_eq!(scan.count, 3, "{name}: a three-card offer read as {} cards", scan.count);
             assert!(scan.cards_on_screen(), "{name}");
             assert!(scan.augment_screen_open(), "{name}");
             // Two grabs: the reroll strip, then the card area. The hide button is never consulted,
@@ -553,7 +675,7 @@ mod tests {
         assert_eq!(cap.grabs.len(), 2, "grabbed more than the two small boxes: {:?}", cap.grabs);
         let area = |r: &PixelRect| r.width as u64 * r.height as u64;
         let cheap: u64 = cap.grabs.iter().map(area).sum();
-        let cards = layout.cards(&client).iter().copied().reduce(|a, b| a.union(&b)).unwrap();
+        let cards = layout.cards(&client, 3).iter().copied().reduce(|a, b| a.union(&b)).unwrap();
         assert!(cheap * 4 < area(&cards), "cheap path {cheap} px against a card area of {} px", area(&cards));
 
         // The sweep is the deliberate exception: it looks at the cards without any button.
@@ -575,7 +697,7 @@ mod tests {
             // Paint over the hide-augments button, and over the lower half of the cards, which is
             // how far a long tooltip reaches.
             let b = layout.button(&client);
-            let cards = layout.cards(&client);
+            let cards = layout.cards(&client, 3);
             let covered = [
                 b,
                 PixelRect::new(
@@ -608,8 +730,9 @@ mod tests {
         let card = FrameMatch { present: true, score: 0.7, ..FrameMatch::absent() };
         let reroll = RerollMatch { score: 0.9, present: true, spent: false };
         let scan = |rerolls: usize, frames: usize, button: bool| CardScan {
-            rerolls: std::array::from_fn(|i| if i < rerolls { reroll } else { RerollMatch::absent() }),
-            frames: std::array::from_fn(|i| if i < frames { card } else { FrameMatch::absent() }),
+            count: 3,
+            rerolls: (0..3).map(|i| if i < rerolls { reroll } else { RerollMatch::absent() }).collect(),
+            frames: (0..3).map(|i| if i < frames { card } else { FrameMatch::absent() }).collect(),
             button: ButtonMatch { score: if button { 0.9 } else { 0.1 }, present: button },
             titles: None,
             values: None,
@@ -654,5 +777,183 @@ mod tests {
         rerolled[1] = titles[2].clone();
         let moved = Fingerprint::of(&titles).distance(&Fingerprint::of(&rerolled));
         assert!(moved > 4.0, "a rerolled card moved the fingerprint by only {moved}");
+    }
+
+    /// The first four-card offer (D-095): the four-card row's rerolls answer, after the three-card
+    /// row found nothing, and four title blocks come out holding their one-line titles. The quest
+    /// badges on the first two cards are far above the title block and add no line to it.
+    #[test]
+    fn a_four_card_offer_is_scanned_as_four_cards() {
+        let detectors = detectors();
+        let layout = AugmentLayout::default();
+        let mut cap = counting(load(FOUR_CARD_SCREEN.1));
+        let client = cap.game_client_rect().unwrap();
+        let scan = scan_cards(&mut cap, &client, &layout, &detectors, false).unwrap();
+
+        assert_eq!(scan.count, 4);
+        assert_eq!(scan.rerolls.len(), 4);
+        println!("rerolls {:?}", scan.rerolls.iter().map(|r| r.score).collect::<Vec<_>>());
+        assert!(scan.rerolls[0].present, "the first reroll of the row answers: {:?}", scan.rerolls);
+        assert!(scan.frames.iter().all(|f| f.present), "{:?}", scan.frames);
+        // Still two grabs: one strip for both rows of rerolls, then the four-card area.
+        assert_eq!(cap.grabs.len(), 2, "{:?}", cap.grabs);
+        let titles = scan.titles.expect("title crops");
+        assert_eq!(titles.len(), 4);
+        for (i, t) in titles.iter().enumerate() {
+            let lines = title_line_crops(t, layout.title_lines());
+            assert_eq!(lines.len(), 1, "card {i}: a one-line title cut into {} lines", lines.len());
+        }
+        assert_eq!(scan.values.map(|v| v.len()), Some(4));
+    }
+
+    /// With the rerolls painted over, the frames alone find the four-card row, again only after the
+    /// three-card row found nothing.
+    #[test]
+    fn without_rerolls_the_frames_tell_four_cards_from_three() {
+        let detectors = detectors();
+        let layout = AugmentLayout::default();
+        let mut frame = load(FOUR_CARD_SCREEN.1);
+        let client = PixelRect::new(0, 0, frame.width(), frame.height());
+        for r in layout.rerolls(&client, 4).into_iter().chain(layout.rerolls(&client, 3)) {
+            for y in r.y as u32 - 12..r.y as u32 + r.height + 12 {
+                for x in r.x as u32 - 12..r.x as u32 + r.width + 12 {
+                    frame.put_pixel(x, y, Rgba([12, 14, 18, 255]));
+                }
+            }
+        }
+        let mut cap = StillCapture { frame };
+        let scan = scan_cards(&mut cap, &client, &layout, &detectors, true).unwrap();
+        assert!(!scan.rerolls.iter().any(|r| r.present), "{:?}", scan.rerolls);
+        assert_eq!(scan.count, 4);
+        assert_eq!(scan.rerolls.len(), 4, "the rerolls reported are the four-card row's");
+        assert_eq!(scan.titles.map(|t| t.len()), Some(4));
+    }
+
+    /// A 5:4 window cannot hold four cards where they were measured, so the four-card row is never
+    /// looked for there: a three-card offer still reads, and nothing is captured outside the window.
+    #[test]
+    fn a_window_too_narrow_for_four_cards_only_looks_for_three() {
+        let detectors = detectors();
+        let layout = AugmentLayout::default();
+        let (name, bytes) = crate::frames::tests::REROLL_SCREENS[0];
+        assert!(name.starts_with("1280x1024"));
+        let mut cap = counting(load(bytes));
+        let client = cap.game_client_rect().unwrap();
+        assert_eq!(layout.counts_that_fit(&client), [3]);
+        let scan = scan_cards(&mut cap, &client, &layout, &detectors, false).unwrap();
+        assert_eq!(scan.count, 3);
+        assert!(scan.cards_on_screen());
+        assert!(cap.grabs.iter().all(|g| g.intersect(&client) == Some(*g)), "{:?}", cap.grabs);
+    }
+
+    /// Idle, a look checks the three-card row and one box of the four-card row, so it costs one
+    /// correlation more than before four-card offers existed, not four more. During an offer the
+    /// row on screen comes first and in full.
+    #[test]
+    fn the_unexpected_row_costs_one_box() {
+        let plan = |expected, probe| reroll_plan(&[3, 4], ScanHint { expected, probe });
+        assert_eq!(plan(None, 0), [(3, vec![0, 1, 2]), (4, vec![0])]);
+        assert_eq!(plan(None, 6), [(3, vec![0, 1, 2]), (4, vec![2])], "the probe turns over the boxes");
+        assert_eq!(plan(Some(3), 1), [(3, vec![0, 1, 2]), (4, vec![1])]);
+        assert_eq!(plan(Some(4), 4), [(4, vec![0, 1, 2, 3]), (3, vec![1])]);
+        // A count that does not fit (four on 5:4) is neither expected nor probed.
+        assert_eq!(reroll_plan(&[3], ScanHint { expected: Some(4), probe: 3 }), [(3, vec![0, 1, 2])]);
+        assert!(reroll_plan(&[], ScanHint::default()).is_empty());
+    }
+
+    /// Whichever box of the four-card row the probe lands on, an idle look finds the offer, and the
+    /// strip it grabs holds the three-card row and that one box only.
+    #[test]
+    fn an_idle_look_finds_four_cards_from_any_probed_box() {
+        let detectors = detectors();
+        let layout = AugmentLayout::default();
+        let frame = load(FOUR_CARD_SCREEN.1);
+        let client = PixelRect::new(0, 0, frame.width(), frame.height());
+        let margin = (client.height as f32 * REROLL_MARGIN).round() as i32;
+        let grow = |b: PixelRect| {
+            PixelRect::new(b.x - margin, b.y - margin, b.width + 2 * margin as u32, b.height + 2 * margin as u32)
+        };
+        let three = layout.rerolls(&client, 3).into_iter().map(grow).reduce(|a, b| a.union(&b)).unwrap();
+        for probe in 0..4 {
+            let mut cap = counting(frame.clone());
+            let hint = ScanHint { expected: None, probe };
+            let scan = scan_cards_hinted(&mut cap, &client, &layout, &detectors, false, hint).unwrap();
+            assert_eq!(scan.count, 4, "probe {probe}");
+            assert!(scan.rerolls[probe].present, "probe {probe}: {:?}", scan.rerolls);
+            assert_eq!(scan.titles.map(|t| t.len()), Some(4));
+            assert_eq!(cap.grabs[0], three.union(&grow(layout.reroll(&client, 4, probe))), "probe {probe}");
+        }
+    }
+
+    /// With the four-card row expected, a three-card offer is still found by its probe.
+    #[test]
+    fn an_expected_four_card_row_does_not_hide_three_cards() {
+        let detectors = detectors();
+        let layout = AugmentLayout::default();
+        let (_, bytes) = crate::frames::tests::REROLL_SCREENS.iter().find(|(n, _)| n.starts_with("1920x1080")).unwrap();
+        let frame = load(bytes);
+        let client = PixelRect::new(0, 0, frame.width(), frame.height());
+        for probe in 0..3 {
+            let mut cap = StillCapture { frame: frame.clone() };
+            let hint = ScanHint { expected: Some(4), probe };
+            let scan = scan_cards_hinted(&mut cap, &client, &layout, &detectors, false, hint).unwrap();
+            assert_eq!(scan.count, 3, "probe {probe}");
+            assert!(scan.cards_on_screen());
+        }
+    }
+
+    /// On 4:3 the outer cards of a four-card row sit closer to the window edge than the search
+    /// margin. Their search box is clipped to the window, so they are still matched. The window is
+    /// simulated from the real four-card capture: its middle 4:3, scaled to 1024x768 and 1280x960.
+    #[test]
+    fn the_outer_cards_of_four_are_matched_on_4_3() {
+        let detectors = detectors();
+        let layout = AugmentLayout::default();
+        let full = load(FOUR_CARD_SCREEN.1);
+        let w = full.height() * 4 / 3;
+        let middle = crop_rgba(&full, &PixelRect::new(((full.width() - w) / 2) as i32, 0, w, full.height())).unwrap();
+        for (width, height) in [(1024, 768), (1280, 960)] {
+            let frame = image::imageops::resize(&middle, width, height, image::imageops::FilterType::Triangle);
+            let client = PixelRect::new(0, 0, width, height);
+            assert!(layout.fits(&client, 4), "{width}x{height}");
+            // Rerolls painted over, so the frames have to find the row on their own.
+            let mut frame = frame;
+            for r in layout.rerolls(&client, 4).into_iter().chain(layout.rerolls(&client, 3)) {
+                for y in r.y.max(0) as u32..(r.y as u32 + r.height + 6).min(height) {
+                    for x in (r.x - 6).max(0) as u32..(r.x as u32 + r.width + 6).min(width) {
+                        frame.put_pixel(x, y, Rgba([12, 14, 18, 255]));
+                    }
+                }
+            }
+            let mut cap = StillCapture { frame };
+            let scan = scan_cards(&mut cap, &client, &layout, &detectors, true).unwrap();
+            let scores: Vec<f32> = scan.frames.iter().map(|f| f.score).collect();
+            println!("{width}x{height}: {scores:?}");
+            assert_eq!(scan.count, 4, "{width}x{height}: {scores:?}");
+            assert!(scan.frames.iter().all(|f| f.present), "{width}x{height}: {scores:?}");
+        }
+    }
+
+    /// Four titles read and matched, one per card.
+    #[test]
+    fn reads_and_matches_four_cards() {
+        let n = |id, name: &str| AugmentName { id, name: name.into(), rarity: "kPrismatic".into() };
+        let matcher = AugmentMatcher::new(
+            MatcherConfig::default(),
+            &[n(1, "Urf's Champion"), n(2, "Bouncing Bees"), n(3, "Blade Waltz"), n(4, "Titan's Resolve")],
+        );
+        let ocr = ScriptedOcr::new(["Urf's Champion", "Bouncing Bees", "Blade Waltz", "Titan's Resolve"]);
+        let crops = vec![RgbaImage::new(40, 10); 4];
+        let read = read_offer(&ocr, &matcher, &crops, TitleLines::SINGLE).unwrap();
+        assert_eq!(read.reading.slots, [Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!(read.texts.len(), 4);
+    }
+
+    /// Three blocks against four is a different offer, never "unchanged".
+    #[test]
+    fn a_different_card_count_is_a_full_change() {
+        let three = vec![RgbaImage::new(40, 10); 3];
+        let four = vec![RgbaImage::new(40, 10); 4];
+        assert_eq!(Fingerprint::of(&three).distance(&Fingerprint::of(&four)), 255.0);
     }
 }

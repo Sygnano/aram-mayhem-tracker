@@ -9,8 +9,6 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::augments::OFFER_SLOTS;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AnvilTier {
@@ -53,8 +51,8 @@ pub struct AnvilDecision {
     /// `None` when the cards did not agree on one. No labels are drawn then: a wrong rank is worse
     /// than none.
     pub tier: Option<AnvilTier>,
-    /// The shard on each card, once the tier is known.
-    pub shards: [Option<String>; OFFER_SLOTS],
+    /// The shard on each card, once the tier is known; one entry per card either way.
+    pub shards: Vec<Option<String>>,
     /// Why there is no tier, for the debug view.
     pub problem: Option<String>,
 }
@@ -126,11 +124,11 @@ fn card_vote(catalogue: &[ShardInfo], card: &CardEvidence) -> Option<AnvilTier> 
     (tiers.len() == 1).then(|| tiers[0])
 }
 
-/// Decides the offer's tier from the three cards, then names the shard on each.
+/// Decides the offer's tier from its cards, then names the shard on each.
 ///
 /// An offer is one tier, so the cards vote and the majority wins. One misread card (a `2` read for
-/// a `25`) is outvoted by the other two. A draw, or no votes at all, decides nothing.
-pub fn decide(catalogue: &[ShardInfo], cards: &[CardEvidence; OFFER_SLOTS]) -> AnvilDecision {
+/// a `25`) is outvoted by the others. A draw, or no votes at all, decides nothing.
+pub fn decide(catalogue: &[ShardInfo], cards: &[CardEvidence]) -> AnvilDecision {
     let votes: Vec<AnvilTier> = cards.iter().filter_map(|c| card_vote(catalogue, c)).collect();
     let count = |t: AnvilTier| votes.iter().filter(|v| **v == t).count();
     let best = AnvilTier::ALL.iter().copied().max_by_key(|t| count(*t)).filter(|t| count(*t) > 0);
@@ -142,13 +140,16 @@ pub fn decide(catalogue: &[ShardInfo], cards: &[CardEvidence; OFFER_SLOTS]) -> A
         } else {
             format!("the cards disagree on the tier: {votes:?}")
         };
-        return AnvilDecision { tier: None, shards: Default::default(), problem: Some(problem) };
+        return AnvilDecision { tier: None, shards: vec![None; cards.len()], problem: Some(problem) };
     };
 
-    let shards = std::array::from_fn(|i| {
-        let kind = cards[i].kind.as_deref()?;
-        catalogue.iter().find(|s| s.kind == kind && s.tier == tier).map(|s| s.id.clone())
-    });
+    let shards = cards
+        .iter()
+        .map(|card| {
+            let kind = card.kind.as_deref()?;
+            catalogue.iter().find(|s| s.kind == kind && s.tier == tier).map(|s| s.id.clone())
+        })
+        .collect();
     AnvilDecision { tier: Some(tier), shards, problem: None }
 }
 

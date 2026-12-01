@@ -19,6 +19,8 @@ export interface CardAnchor {
   anvilBottomY: number;
   /** The panel's width: the card frame scaled by the configured `panelWidth`. */
   width: number;
+  /** The card frame's own width, so the augment list can stay clear of the last card. */
+  cardWidth: number;
 }
 
 /** Mirrors crates/aramkit-client/src/types.rs, which mirrors the service's wire contract. */
@@ -165,8 +167,8 @@ export interface Snapshot {
     stagesSeen: number;
     offerDue: boolean;
     ocrBlocker: string | null;
-    /** Null until the game window size is known. */
-    cardAnchors: [CardAnchor, CardAnchor, CardAnchor] | null;
+    /** One per card on screen, three or four (D-095). Null until the game window size is known. */
+    cardAnchors: CardAnchor[] | null;
     /** Every augment seen this game. They cannot be offered again. */
     seenAugmentIds: number[];
   };
@@ -259,6 +261,8 @@ export interface Snapshot {
     /** Empty outside an offer: the card area is only captured once something cheaper found a reason. */
     cards: CardFrame[];
     cardsOnScreen: boolean;
+    /** How many cards the last scan found the row of: 3 or 4 (D-095). */
+    cardCount: number;
     lastOcr: { texts: string[]; scores: (number | null)[]; atGameTime: number; millis: number } | null;
     /** The raw stat anvil reading, when the cards on screen are shards. */
     anvil: AnvilRead | null;

@@ -48,16 +48,16 @@ fn measure_detectors_and_ocr_on_anvil_cards() {
         println!("== {name}");
         println!(
             "   rerolls {:?}  button {:.3} present={}  frames {:?}",
-            scan.rerolls.map(|r| (r.score * 1000.0).round() / 1000.0),
+            scan.rerolls.iter().map(|r| (r.score * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
             scan.button.score,
             scan.button.present,
-            scan.frames.map(|f| ((f.score * 1000.0).round() / 1000.0, f.present)),
+            scan.frames.iter().map(|f| ((f.score * 1000.0).round() / 1000.0, f.present)).collect::<Vec<_>>(),
         );
 
         for i in 0..3 {
             let cx = layout.card_centers[i];
             let crops = [
-                layout.title(&client, i),
+                layout.title(&client, 3, i),
                 band(&client, cx, 0.465, 0.110, 0.022),
                 band(&client, cx, 0.497, 0.110, 0.022),
             ];

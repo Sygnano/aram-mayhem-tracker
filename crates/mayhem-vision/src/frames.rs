@@ -285,6 +285,48 @@ pub(crate) mod tests {
         REROLL_SCREENS[4],
     ];
 
+    /// The first four-card offer (D-095), native 3440×1440, game time 00:26, level 3: Urf's
+    /// Champion, Bouncing Bees, Blade Waltz, Titan's Resolve, all Prismatic, rerolls unused. The
+    /// first two carry the quest badge (a scroll in a circle) on their top-right corner.
+    pub(crate) const FOUR_CARD_SCREEN: (&str, &[u8]) =
+        ("3440x1440 four cards", include_bytes!("../tests/fixtures/screens/augments_3440x1440_four.png"));
+
+    /// The four frames are found where the four-card row puts them, the two under a quest badge
+    /// included, and nothing is found where a three-card row would put its cards.
+    #[test]
+    fn finds_all_four_cards_of_a_four_card_offer_quest_badges_included() {
+        let detector = FrameDetector::bundled(FrameDetectorConfig::default()).unwrap();
+        let frame = load(FOUR_CARD_SCREEN.1);
+        let client = full(&frame);
+        let layout = AugmentLayout::default();
+        let margin = (client.height as f32 * 0.01).round() as i32;
+        let detect = |count: usize| -> Vec<FrameMatch> {
+            layout
+                .cards(&client, count)
+                .iter()
+                .map(|c| {
+                    let grown = PixelRect::new(
+                        c.x - margin,
+                        c.y - margin,
+                        c.width + 2 * margin as u32,
+                        c.height + 2 * margin as u32,
+                    );
+                    detector.detect(&crop_rgba(&frame, &grown).unwrap(), c.width, c.height, margin as u32)
+                })
+                .collect()
+        };
+        let four = detect(4);
+        println!("four-card row: {:?}", four.iter().map(|m| m.score).collect::<Vec<_>>());
+        for (i, m) in four.iter().enumerate() {
+            assert!(m.present, "card {i}: {m:?}");
+        }
+        // The quest badge sits inside the top band the outline is matched over (D-035). It costs
+        // the two badged cards a little; the measured scores are in D-095.
+        let three = detect(3);
+        println!("three-card row on the same screen: {:?}", three.iter().map(|m| m.score).collect::<Vec<_>>());
+        assert!(three.iter().all(|m| !m.present), "a three-card row found on a four-card screen: {three:?}");
+    }
+
     /// Full-window offers of the other two rarities: a 3440×1440 game scaled to 2000×837.
     /// Prismatic: Ultimate Revolution, Blade Waltz, Overloaded (a champion portrait overlaps the
     /// third frame). Silver: Infernal Soul, Juiced, FireFox.
@@ -334,7 +376,7 @@ pub(crate) mod tests {
         let layout = AugmentLayout::default();
         let margin = (client.height as f32 * 0.01).round() as i32;
         layout
-            .cards(client)
+            .cards(client, 3)
             .iter()
             .map(|c| {
                 let grown = PixelRect::new(
@@ -367,7 +409,7 @@ pub(crate) mod tests {
             // Paint the tooltip where the real one sits: opaque dark grey from 45% of the card
             // height downwards, across the full width of the card area, measured off an in-game
             // capture of a long tooltip (2026-09-30).
-            let cards = layout.cards(&client);
+            let cards = layout.cards(&client, 3);
             let top = cards[0].y + (cards[0].height as f32 * 0.45) as i32;
             let left = cards[0].x.max(0) as u32;
             let right = ((cards[2].x + cards[2].width as i32) as u32).min(frame.width());

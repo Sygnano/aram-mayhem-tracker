@@ -1,11 +1,13 @@
 //! Keeps the transparent overlay window glued to a League window's client area.
 //!
 //! There are two hosts, not one: the in-game window for the augment panels, and the League *client*
-//! window for the champ-select badges. The same overlay window moves between them, because being
-//! *owned by* the host is the whole mechanism -- a window can only be owned by one other.
+//! window for the champ-select badges. The same overlay window moves between them.
 //!
-//! The overlay is *owned by* the game window (floats above it,
-//! never above unrelated apps, minimises with it) rather than globally always-on-top; it never
+//! The overlay sits directly above its host in the z-order (above it, never above unrelated apps)
+//! rather than globally always-on-top, and [`sync`] keeps it there itself: see [`keep_above`]. It is
+//! **not owned by** the host. A window owned by a window of another process shares that process's
+//! input queue, which chained League's clicks to our UI thread and to WebView2, and left the client
+//! or the game unclickable whenever either of those stalled or held the mouse (D-096). It never
 //! takes focus (`WS_EX_NOACTIVATE`), stays off the taskbar and alt-tab (`WS_EX_TOOLWINDOW`), is
 //! click-through, and **is** included in screen capture so it can be screenshotted and streamed. The
 //! vision worker is kept off our own panels by the capture side instead (no `CAPTUREBLT` over a
@@ -47,8 +49,9 @@ impl OverlayTarget {
 
 #[derive(Default)]
 pub struct OverlayState {
+    /// The window the overlay was last placed on.
     #[allow(dead_code)]
-    owner: Option<isize>,
+    host: Option<isize>,
     #[allow(dead_code)]
     rect: Option<(i32, i32, u32, u32)>,
     #[allow(dead_code)]
@@ -80,9 +83,9 @@ pub fn setup(app: &AppHandle) {
 ///   borderless and fills the screen, so its window stays where it is when you alt-tab away — an
 ///   overlay that ignored focus would sit on top of whatever you switched to.
 /// - **On the client**, it stays up whenever the client window is visible. The client is an ordinary
-///   window, so it is already behind whatever you switched to, and the overlay is owned by it and
-///   therefore behind that too. There is nothing to float over, and champ select is exactly when you
-///   want to read the numbers while doing something else.
+///   window, so it is already behind whatever you switched to, and the overlay is kept directly above
+///   it and therefore behind that too. There is nothing to float over, and champ select is exactly
+///   when you want to read the numbers while doing something else.
 ///
 /// Being *visible* without focus is not the same as being *clickable* without focus — see
 /// [`sync_click_through`].
@@ -94,9 +97,8 @@ pub fn sync(app: &AppHandle, st: &mut OverlayState, target: OverlayTarget, has_c
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowLongPtrW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_NONE, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE,
+        SW_SHOWNOACTIVATE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     let mut status = OverlayStatus { target: target.name(), has_content, ..Default::default() };
@@ -133,17 +135,20 @@ pub fn sync(app: &AppHandle, st: &mut OverlayState, target: OverlayTarget, has_c
     // pointer of ours. A host that closed in between makes its calls fail, and each failure is
     // tolerated.
     unsafe {
-        if st.owner != Some(host.0 as isize) {
-            // Re-owning a *visible* window leaves its z-order undefined: it lands behind the game
-            // and only surfaces when the owner is next activated, which is why the overlay used to
-            // need an alt-tab to appear. Hide first, re-own, then show and raise below.
+        if st.host != Some(host.0 as isize) {
+            // A new host: hidden while it moves over, so it is never seen for a frame where the last
+            // host was, then shown and put above the new one below.
+            //
+            // **Never owned by the host** (`GWLP_HWNDPARENT`), which is what this used to do to keep
+            // it above: a window owned by another process's window shares its input queue, and that
+            // tied League's clicks to our UI thread and to WebView2 (D-096). [`keep_above`] does the
+            // job instead.
             if st.visible {
                 let _ = ShowWindow(overlay, SW_HIDE);
                 st.visible = false;
             }
             let ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
             SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize);
-            SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, host.0 as isize);
             // **Capturable on purpose.** `WDA_EXCLUDEFROMCAPTURE` used to be set here so the vision
             // worker could not read our own panels, but it excludes the overlay from *every* capture
             // path the compositor serves — the Snipping Tool, Print Screen, OBS, Discord — which made
@@ -153,8 +158,8 @@ pub fn sync(app: &AppHandle, st: &mut OverlayState, target: OverlayTarget, has_c
             // onwards — [`relatch_layered`] clears the bit only to set it again in the next call — so
             // our own samples still never see it.
             //
-            // Set explicitly rather than left alone: a window keeps its display affinity across
-            // re-owning, so an overlay that was excluded once would stay excluded for the session.
+            // Set explicitly rather than left alone, so nothing that ever excluded it can leave it
+            // excluded for the session.
             if let Err(e) = SetWindowDisplayAffinity(overlay, WDA_NONE) {
                 log::warn!("clearing the overlay's display affinity failed ({e}); it may not appear in screenshots");
             }
@@ -165,7 +170,7 @@ pub fn sync(app: &AppHandle, st: &mut OverlayState, target: OverlayTarget, has_c
                     "the overlay is not WS_EX_LAYERED: vision samples will now include the overlay's own panels"
                 );
             }
-            st.owner = Some(host.0 as isize);
+            st.host = Some(host.0 as isize);
             st.rect = None;
         }
         // Only the client is ever dragged. In between ticks the hook keeps the overlay on it; the
@@ -185,23 +190,28 @@ pub fn sync(app: &AppHandle, st: &mut OverlayState, target: OverlayTarget, has_c
                 st.rect = Some(rect);
             }
         }
+        // Directly above the host, checked every tick: nothing else keeps it there now that it is not
+        // owned, and the host lands on top of it each time it is activated. Placed before it is
+        // shown, so it never appears at a stale place in the z-order, over some other app.
+        // `SW_SHOWNOACTIVATE` does not reorder.
+        keep_above(overlay, host);
         if !st.visible {
             let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
-            // Raise to the top of the owner's group without taking focus. `SW_SHOWNOACTIVATE`
-            // alone does not reorder, so without this the overlay can come back underneath.
-            let raise = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            let _ = SetWindowPos(overlay, Some(HWND_TOP), 0, 0, 0, 0, raise);
             st.visible = true;
         }
-        // Give the client its focus back after a click on one of our buttons. `WS_EX_NOACTIVATE`
+        // Give the host its focus back after a click on one of our buttons. `WS_EX_NOACTIVATE`
         // only stops Windows activating the overlay on a click; it does not stop the webview, which
         // focuses itself on mouse-down and takes the overlay to the foreground with it. Left alone,
         // the client stays inactive until the player clicks it again.
         //
+        // In game the overlay has no buttons and is always click-through, so it should never be in
+        // front there; if it ever is, the game gets the foreground back the same way rather than
+        // being left without keyboard focus.
+        //
         // Not while a button is held: the click is only delivered on release, and moving the
         // foreground in between takes the webview's mouse capture away and loses it. We are the
         // foreground process at this point, so `SetForegroundWindow` is allowed to do this.
-        if matches!(target, OverlayTarget::Client) && foreground == overlay {
+        if foreground == overlay {
             let held = |vk: i32| GetAsyncKeyState(vk) < 0;
             if !held(VK_LBUTTON.0 as i32) && !held(VK_RBUTTON.0 as i32) {
                 let _ = SetForegroundWindow(host);
@@ -312,19 +322,95 @@ fn relatch_layered(overlay: windows::Win32::Foundation::HWND) {
     }
 }
 
-/// Follows the League client window while it is dragged.
+/// Puts the overlay directly above `host` in the z-order, unless it already is there. Returns whether
+/// it had to move.
 ///
-/// [`sync`] asks where the host is every 16 ms, which is enough to keep up with everything except a
-/// drag: the client moves on one frame and the overlay catches up on a later one, and the gap shows as
-/// a seam. Here Windows reports the move instead - `EVENT_OBJECT_LOCATIONCHANGE` - and the overlay is
-/// re-placed as soon as the report arrives. The polling stays, and stays in charge of everything else:
-/// which host, visibility, ownership, and the hit-test shape after a resize.
+/// This is what ownership used to do for free, and what replaces it (D-096): above the host, so it is
+/// drawn over it, and no higher, so an app the player switched to stays in front of both.
 ///
-/// **This runs no code in any League process.** The hook is `WINEVENT_OUTOFCONTEXT`: the callback is
-/// called here, in our own process, from this thread's message loop. That is the same mechanism
+/// "Already there" means nothing visible sits between the two. Two kinds of window in between are
+/// ignored: invisible ones (Windows keeps IME windows just above a focused window), and other
+/// click-through overlays, which cannot be what the player switched to. Moving under one of those
+/// at every tick would fight another app keeping its own overlay above the client.
+///
+/// Getting there takes some care, because the obvious call does not work: from a process that is not
+/// in the foreground, `SetWindowPos(HWND_TOP)` leaves the window **below** the foreground window,
+/// which is usually the host itself. Measured, with the two calls below that do work:
+///
+/// - Usually something that is not topmost sits directly above the host: another app, or an invisible
+///   IME window. The overlay is inserted right after it, which is right above the host, foreground or
+///   not.
+/// - When nothing does, or the next window up is topmost (the taskbar), the host is the highest
+///   ordinary window. The overlay is made topmost and at once not topmost again, which lands it at
+///   the top of the ordinary windows: above the host, below anything topmost. Inserting it after a
+///   topmost window instead was not measured, so it is not relied on.
+#[cfg(windows)]
+fn keep_above(overlay: windows::Win32::Foundation::HWND, host: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongPtrW, IsWindowVisible, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
+    };
+
+    /// Far more ignorable windows than ever sit above one window. Past it, the overlay is simply
+    /// re-placed, after which it is found on the first step.
+    const WALK_LIMIT: usize = 64;
+
+    // SAFETY: window-manager queries, and repositioning of our own window. The handles are only
+    // compared and handed back to Win32; one that has gone stale makes its call fail, which ends the
+    // walk or leaves the overlay where it was until the next tick.
+    unsafe {
+        let ex = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let ignorable = |h: HWND| {
+            let click_through = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+            !IsWindowVisible(h).as_bool() || ex(h) & click_through == click_through
+        };
+        let mut above = GetWindow(host, GW_HWNDPREV);
+        for _ in 0..WALK_LIMIT {
+            match above {
+                Ok(h) if h == overlay => return false,
+                Ok(h) if ignorable(h) => above = GetWindow(h, GW_HWNDPREV),
+                _ => break,
+            }
+        }
+
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        match GetWindow(host, GW_HWNDPREV) {
+            Ok(next_up) if ex(next_up) & WS_EX_TOPMOST.0 as isize == 0 => {
+                let _ = SetWindowPos(overlay, Some(next_up), 0, 0, 0, 0, flags);
+            }
+            _ => {
+                let _ = SetWindowPos(overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(overlay, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+    true
+}
+
+/// Follows the League client window while it is dragged, and when it comes to the front.
+///
+/// [`sync`] asks where the host is every 16 ms, which is enough to keep up with everything except two
+/// things that happen between ticks and show in between:
+///
+/// - **A drag**: the client moves on one frame and the overlay catches up on a later one, and the gap
+///   shows as a seam. Windows reports the move - `EVENT_OBJECT_LOCATIONCHANGE` - and the overlay is
+///   re-placed as soon as the report arrives.
+/// - **The client being activated**: it jumps above the overlay, which is no longer owned by it and so
+///   no longer comes along (D-096). Until the overlay is put back above, the blocks are gone. Windows
+///   reports the activation - `EVENT_SYSTEM_FOREGROUND` - and [`keep_above`](super::keep_above) runs
+///   at once rather than at the next tick.
+///
+/// The polling stays, and stays in charge of everything else: which host, visibility, the z-order when
+/// an event is missed, and the hit-test shape after a resize.
+///
+/// **This runs no code in any League process.** The hooks are `WINEVENT_OUTOFCONTEXT`: the callbacks
+/// are called here, in our own process, from this thread's message loop. That is the same mechanism
 /// screen readers and window managers use to watch other windows, and the opposite of an in-context
-/// hook, which would have Windows load our code into the watched process. It is also only ever set on
-/// the *client's* window thread, never on the game: the game is borderless and does not move.
+/// hook, which would have Windows load our code into the watched process. They are only ever set on
+/// the *client*, never on the game: the game is borderless and does not move, and the overlay is only
+/// shown over it while it is already in front.
 #[cfg(windows)]
 mod follow {
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -334,8 +420,8 @@ mod follow {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowPos,
-        EVENT_OBJECT_LOCATIONCHANGE, MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-        WINEVENT_OUTOFCONTEXT, WM_APP,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        SWP_NOZORDER, WINEVENT_OUTOFCONTEXT, WM_APP,
     };
 
     /// The window being followed, or 0 for none. Written by [`set_host`], read by the callback.
@@ -343,6 +429,9 @@ mod follow {
     static OVERLAY: AtomicIsize = AtomicIsize::new(0);
     /// The hook thread's id, once it has a message queue to post to. 0 before that.
     static THREAD: AtomicU32 = AtomicU32::new(0);
+
+    /// What `SetWinEventHook` calls back.
+    type Callback = unsafe extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32);
 
     pub fn spawn() {
         if let Err(e) = std::thread::Builder::new().name("overlay-follow".into()).spawn(run) {
@@ -371,9 +460,9 @@ mod follow {
 
     fn run() {
         let mut msg = MSG::default();
-        let mut hook: Option<HWINEVENTHOOK> = None;
-        // SAFETY: `msg` and `process` outlive the calls that fill them. The hook is set and removed
-        // on this one thread, as the API requires, and its callback is a plain function that lives
+        let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
+        // SAFETY: `msg` and `process` outlive the calls that fill them. The hooks are set and removed
+        // on this one thread, as the API requires, and their callbacks are plain functions that live
         // as long as the process. The host handle read back from the atomic is only handed to
         // Win32, never dereferenced.
         unsafe {
@@ -382,13 +471,14 @@ mod follow {
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             THREAD.store(GetCurrentThreadId(), Ordering::Release);
 
-            // Out-of-context events are delivered from inside `GetMessageW`, which calls `on_moved`
-            // directly, so there is nothing to dispatch. What comes back out is our own `WM_APP`.
+            // Out-of-context events are delivered from inside `GetMessageW`, which calls the
+            // callbacks directly, so there is nothing to dispatch. What comes back out is our own
+            // `WM_APP`.
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message != WM_APP {
                     continue;
                 }
-                if let Some(old) = hook.take() {
+                for old in hooks.drain(..) {
                     let _ = UnhookWinEvent(old);
                 }
                 let host = HOST.load(Ordering::Acquire);
@@ -400,26 +490,56 @@ mod follow {
                 if thread == 0 {
                     continue;
                 }
-                // Scoped to the one thread that owns the client window: nothing is heard from any
-                // other process, and not from the client's other threads either.
-                let new = SetWinEventHook(
+                let hook = |event: u32, callback: Callback, thread: u32, what: &str| {
+                    let new =
+                        SetWinEventHook(event, event, None, Some(callback), process, thread, WINEVENT_OUTOFCONTEXT);
+                    if new.is_invalid() {
+                        log::warn!("overlay follow: SetWinEventHook failed; {what}");
+                        None
+                    } else {
+                        Some(new)
+                    }
+                };
+                // Moves: scoped to the one thread that owns the client window. Nothing is heard from
+                // any other process, and not from the client's other threads either.
+                hooks.extend(hook(
                     EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(on_moved),
-                    process,
+                    on_moved,
                     thread,
-                    WINEVENT_OUTOFCONTEXT,
-                );
-                if new.is_invalid() {
-                    log::warn!(
-                        "overlay follow: SetWinEventHook failed; the overlay will trail a dragged client window"
-                    );
-                } else {
-                    hook = Some(new);
-                }
+                    "the overlay will trail a dragged client window",
+                ));
+                // Activations: scoped to the client's process, not its thread, because which of its
+                // threads an activation is reported from is not documented. Only foreground changes
+                // are heard, a handful per minute, and `on_activated` ignores every window but the
+                // client's.
+                hooks.extend(hook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    on_activated,
+                    0,
+                    "the overlay may blink when the client is activated",
+                ));
             }
         }
+    }
+
+    /// # Safety
+    ///
+    /// Only for Windows to call, as the activation hook's callback: it does so from inside
+    /// `GetMessageW` on the hook thread, with a window handle it owns. The body hands handles to
+    /// Win32 and touches no memory of its own beyond two atomics.
+    unsafe extern "system" fn on_activated(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        if id_object != 0 || id_child != 0 || hwnd.0 as isize != HOST.load(Ordering::Acquire) {
+            return;
+        }
+        super::keep_above(HWND(OVERLAY.load(Ordering::Acquire) as *mut _), hwnd);
     }
 
     /// # Safety
@@ -528,3 +648,215 @@ pub fn sync(_app: &AppHandle, _state: &mut OverlayState, target: OverlayTarget, 
 
 #[cfg(not(windows))]
 pub fn sync_click_through(_app: &AppHandle, _state: &mut OverlayState, _buttons: &[mayhem_core::geometry::PixelRect]) {}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetGUIThreadInfo, GetMessageW, GetWindow, GetWindowLongPtrW,
+        PeekMessageW, PostThreadMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GUITHREADINFO, GWLP_HWNDPARENT,
+        GWL_EXSTYLE, GW_HWNDPREV, HWND_BOTTOM, MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_APP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    use super::keep_above;
+
+    const TAKE_CAPTURE: u32 = WM_APP;
+    const DROP_CAPTURE: u32 = WM_APP + 1;
+    const QUIT: u32 = WM_APP + 2;
+
+    /// A window of our own, far off-screen. The z-order does not depend on position, and out there it
+    /// covers nothing while the tests run, a game included.
+    fn window(ex: WINDOW_EX_STYLE, show: bool) -> HWND {
+        // SAFETY: a static class name and caption; every caller destroys the window on its thread.
+        unsafe {
+            let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | ex;
+            let hwnd =
+                CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, -31000, -31000, 160, 90, None, None, None, None)
+                    .expect("test window");
+            if show {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            hwnd
+        }
+    }
+
+    /// Is `a` anywhere above `b` in the z-order?
+    fn is_above(a: HWND, b: HWND) -> bool {
+        // SAFETY: z-order queries; the handles are only compared.
+        let mut up = unsafe { GetWindow(b, GW_HWNDPREV) };
+        while let Ok(h) = up {
+            if h == a {
+                return true;
+            }
+            up = unsafe { GetWindow(h, GW_HWNDPREV) };
+        }
+        false
+    }
+
+    fn directly_above(hwnd: HWND) -> Option<HWND> {
+        // SAFETY: a z-order query.
+        unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok()
+    }
+
+    fn is_topmost(hwnd: HWND) -> bool {
+        // SAFETY: reads a window's extended style.
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 }
+    }
+
+    /// Puts `hwnd` directly below `after`.
+    fn put_after(hwnd: HWND, after: HWND) {
+        // SAFETY: reorders one of the test's own windows.
+        unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }
+            .expect("reorder");
+    }
+
+    /// Stands in for the League window: a window on a thread of its own, with its own message loop,
+    /// which takes and drops the mouse capture when asked. Another thread is all ownership needs to
+    /// merge input queues; a window of another process does the same (measured, D-096).
+    struct Host {
+        hwnd: HWND,
+        thread: u32,
+        answered: mpsc::Receiver<()>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl Host {
+        fn start() -> Self {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (answered_tx, answered_rx) = mpsc::channel();
+            let join = std::thread::spawn(move || {
+                // SAFETY: the window is made, used and destroyed on this thread, and `msg` outlives
+                // every call that fills it.
+                unsafe {
+                    let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    let hwnd = window(WINDOW_EX_STYLE(0), true);
+                    let _ = ready_tx.send((hwnd.0 as isize, GetCurrentThreadId()));
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        match msg.message {
+                            TAKE_CAPTURE => {
+                                let _ = SetCapture(hwnd);
+                            }
+                            DROP_CAPTURE => {
+                                let _ = ReleaseCapture();
+                            }
+                            QUIT => break,
+                            _ => {
+                                DispatchMessageW(&msg);
+                                continue;
+                            }
+                        }
+                        let _ = answered_tx.send(());
+                    }
+                    let _ = DestroyWindow(hwnd);
+                }
+            });
+            let (hwnd, thread) = ready_rx.recv_timeout(Duration::from_secs(5)).expect("the host window");
+            Host { hwnd: HWND(hwnd as *mut _), thread, answered: answered_rx, join: Some(join) }
+        }
+
+        fn ask(&self, what: u32) {
+            // SAFETY: a message with no payload, to a thread running its message loop.
+            unsafe { PostThreadMessageW(self.thread, what, WPARAM(0), LPARAM(0)) }.expect("post to the host");
+            self.answered.recv_timeout(Duration::from_secs(5)).expect("the host answered");
+        }
+
+        /// Does a mouse capture the host takes show up as the calling thread's? Only when the two
+        /// threads share an input queue.
+        fn shares_input_with_us(&self) -> bool {
+            self.ask(TAKE_CAPTURE);
+            let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            // SAFETY: `info` is sized for the call and outlives it.
+            let read = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) };
+            self.ask(DROP_CAPTURE);
+            read.expect("this thread's input state");
+            info.hwndCapture == self.hwnd
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            // SAFETY: as in `ask`. A thread that has already gone makes it fail, which is fine here.
+            let _ = unsafe { PostThreadMessageW(self.thread, QUIT, WPARAM(0), LPARAM(0)) };
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// The fix for D-096: the overlay is put above its host and stays there, and its input is not tied
+    /// to the host's the way ownership tied it.
+    #[test]
+    fn the_overlay_sits_above_its_host_without_sharing_its_input() {
+        let host = Host::start();
+        let overlay = window(WINDOW_EX_STYLE(0), true);
+        // SAFETY: moves the test's own window.
+        unsafe {
+            SetWindowPos(overlay, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                .expect("to the bottom");
+        }
+        assert!(!is_above(overlay, host.hwnd), "the overlay was meant to start below its host");
+
+        assert!(keep_above(overlay, host.hwnd), "the overlay was below its host and was not moved");
+        assert!(is_above(overlay, host.hwnd));
+        assert!(!is_topmost(overlay), "above its host, not above every window");
+        assert!(!keep_above(overlay, host.hwnd), "already in place, so there is nothing to do");
+        assert!(!host.shares_input_with_us(), "the overlay's input is tied to its host's");
+
+        // What the overlay used to do, kept as the reason it no longer does: owning it by the host
+        // merges the two threads' input queues, so a capture the host takes becomes ours too.
+        // SAFETY: sets and clears the owner of the test's own window.
+        let owned = unsafe {
+            SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, host.hwnd.0 as isize);
+            let shares = host.shares_input_with_us();
+            SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, 0);
+            shares
+        };
+        assert!(owned, "ownership no longer merges input queues; D-096 is worth revisiting");
+        assert!(!host.shares_input_with_us(), "clearing the owner separates them again");
+
+        // SAFETY: the test's own window, on the thread that made it.
+        unsafe {
+            let _ = DestroyWindow(overlay);
+        }
+    }
+
+    /// Only a window the player could be looking at, between the host and the overlay, makes the
+    /// overlay move back down: not an invisible one, and not another app's click-through overlay.
+    #[test]
+    fn only_a_visible_window_in_between_moves_the_overlay() {
+        let host = Host::start();
+        let overlay = window(WINDOW_EX_STYLE(0), true);
+        keep_above(overlay, host.hwnd);
+        assert!(is_above(overlay, host.hwnd));
+
+        let hidden = window(WINDOW_EX_STYLE(0), false);
+        let other_overlay = window(WS_EX_LAYERED | WS_EX_TRANSPARENT, true);
+        let app = window(WINDOW_EX_STYLE(0), true);
+        for between in [hidden, other_overlay] {
+            put_after(between, overlay);
+            assert!(!keep_above(overlay, host.hwnd), "{between:?} in between moved the overlay");
+        }
+
+        put_after(app, overlay);
+        assert!(keep_above(overlay, host.hwnd), "a visible window in between was left over the host");
+        assert_eq!(directly_above(host.hwnd), Some(overlay));
+        assert!(is_above(app, overlay), "the app the player switched to stays in front");
+
+        for w in [hidden, other_overlay, app, overlay] {
+            // SAFETY: the test's own windows, on the thread that made them.
+            unsafe {
+                let _ = DestroyWindow(w);
+            }
+        }
+    }
+}
